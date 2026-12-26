@@ -81,10 +81,11 @@ is 'and so is an option after the name' 2 "$status"
 run bj wait -t 08 masked
 is 'a leading zero is a decimal number' 0 "$status"
 
-run bj start -t 4321 quick -- true
+unique=$((100000 + $$)) # no other test run has this limit
+run bj start -t $unique quick -- true
 run bj wait quick
 sleep 1
-is 'a quick job leaves no timer behind' '' "$(ps -axo command | grep '^sleep 4321')"
+is 'a quick job leaves no timer behind' '' "$(ps -axo command | grep "^sleep $unique")"
 
 mkdir "$scratch/no-ps"
 printf '#!/bin/sh\nexit 1\n' > "$scratch/no-ps/ps"

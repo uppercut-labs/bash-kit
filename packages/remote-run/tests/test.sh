@@ -74,17 +74,19 @@ run rr -t 08 one <<< 'echo ok'
 is 'a leading zero is a decimal number' ok "$out"
 
 # Interrupted: end the client, then look at whether the script got to its last line.
-for hosts in one 'one two'; do
+unique=$((100000 + $$)) # no other test run has this limit
+for how in "TERM 130 one" "TERM 130 one two" "KILL 137 one" "KILL 137 one two"; do
+  read -r signal expected hosts <<< "$how"
   rm -f "$scratch/began" "$scratch/finished"
   # shellcheck disable=SC2086
-  "$BASH" "$here/remote-run" $hosts <<< "touch '$scratch/began'; sleep 4; touch '$scratch/finished'" > /dev/null 2>&1 &
+  "$BASH" "$here/remote-run" -t "$unique" $hosts <<< "touch '$scratch/began'; sleep 4; touch '$scratch/finished'" > /dev/null 2>&1 &
   client=$!
   until [ -e "$scratch/began" ]; do sleep 0.1; done
-  kill -TERM "$client"
-  wait "$client"
-  is "an interrupted client returns 130 ($hosts)" 130 $?
+  kill "-$signal" "$client"
+  wait "$client" 2> /dev/null
+  is "a client ended by $signal ($hosts)" "$expected" $?
   sleep 5
-  is "and its script stops ($hosts)" no "$([ -e "$scratch/finished" ] && echo yes || echo no)"
+  is "and its script stops ($signal, $hosts)" no "$([ -e "$scratch/finished" ] && echo yes || echo no)"
 done
 
 cat > "$scratch/bin/ssh" <<'SSH'
@@ -104,5 +106,7 @@ is 'a limit that is not a number is refused' 2 "$status"
 run rr <<< 'true'
 is 'no host is refused' 2 "$status"
 
-is 'no files are left behind' '' "$(ls "$TMPDIR")"
+is 'no timers are left behind' '' "$(ps -ef | grep "[s]leep $unique")"
+# A killed client cannot delete its own files, so only what the hosts leave behind is looked for.
+is 'no files are left behind' '' "$(cd "$TMPDIR" && ls -d remote-run.*/late 2> /dev/null)"
 finish

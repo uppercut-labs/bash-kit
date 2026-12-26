@@ -53,11 +53,20 @@ stop() {
   done
   kill -s KILL -- "-$script"
 }
-trap "stop; exit 129" HUP
-trap "stop; exit 143" TERM
+# Every way out ends the script and both watchers, and deletes the files.
+end() {
+  [ -z "$timer" ] || kill -s KILL -- "-$timer"
+  stop
+  [ -z "$client" ] || kill -s KILL -- "-$client"
+  rm -f "$work/script" "$work/late"
+  rmdir "$work"
+}
+client= timer=
+trap end EXIT
+trap "exit 129" HUP
+trap "exit 143" TERM
 (cat <&4; stop) > /dev/null 5>&- &
 client=$!
-timer=
 if [ "$limit" -gt 0 ]; then
   (sleep "$limit"; : > "$work/late"; stop) > /dev/null 4<&- 5>&- &
   timer=$!
@@ -67,11 +76,7 @@ status=$?
 if [ -e "$work/late" ]; then
   echo "remote-run: ended after $limit seconds" >&5
   status=124
-elif [ -n "$timer" ]; then
-  kill -s KILL -- "-$timer"
 fi
-stop
-kill -s KILL -- "-$client"
 exit "$status"
 '
 
@@ -108,17 +113,19 @@ export MSYS2_ARG_CONV_EXCL='*'
 command="exec bash -c '$remote' remote-run $limit $(($(wc -c < "$work/script"))) $(quote "$directory")"
 for argument in ${arguments[@]+"${arguments[@]}"}; do command+=" $(quote "$argument")"; done
 
-# Runs in a process of its own. Descriptor 9 stays open until that process ends, however it ends.
+# Runs in a process of its own. ssh's input is held open for as long as the main process exists. When that ends,
+# even by KILL, the input closes and the host ends the script.
 on_host() {
-  local link
+  local link feeder
   trap 'kill $(jobs -p) 2> /dev/null; wait; exit 130' TERM
+  { cat "$work/script"; while kill -0 $$; do sleep 1; done; } > "$work/in.$1" 2> /dev/null &
+  feeder=$!
   # shellcheck disable=SC2029
   ssh "${options[@]}" "$2" "$command" < "$work/in.$1" &
   link=$!
-  exec 9> "$work/in.$1"
-  cat "$work/script" >&9
   wait "$link"
   echo $? > "$work/status.$1"
+  kill "$feeder" 2> /dev/null
 }
 
 prefix() { while IFS= read -r line || [ -n "$line" ]; do printf '%s: %s\n' "$1" "$line"; done; }
