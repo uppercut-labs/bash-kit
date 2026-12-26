@@ -3,7 +3,7 @@
 Every command is versioned and released on its own. A release only goes out after the release gate passes on the source tree, the git history and the file that is released.
 
 1. Change the version in the script's `--version` line and in the install command in its README.
-2. `BASHES="/bin/bash /opt/homebrew/bin/bash" tools/check.sh` on macOS. The pull request's checks cover Linux.
+2. `BASHES="/bin/bash /opt/homebrew/bin/bash" tools/check.sh` on macOS. The pull request's checks cover Linux and Bash 3.2 on macOS.
 3. `python tools/release_gate.py --artifact packages/<name>/<name>`
    - The gate needs `RELEASE_GATE_DENYLIST` (a private file of strings that must never ship, kept outside this repo) and `gitleaks` on `PATH` or in `GITLEAKS`.
    - The gate also needs `RELEASE_GATE_ALLOWED_EMAILS`, a comma-separated list of the commit author and committer emails it accepts.

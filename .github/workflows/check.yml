@@ -10,11 +10,17 @@ permissions:
 
 jobs:
   test:
-    name: ShellCheck and tests
-    runs-on: ubuntu-latest
+    name: ShellCheck and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: tools/check.sh
+      - run: command -v shellcheck || brew install shellcheck
+      # On macOS /bin/bash is Bash 3.2, the oldest version the commands support.
+      - run: BASHES=/bin/bash tools/check.sh
