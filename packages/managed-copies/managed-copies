@@ -1,0 +1,1041 @@
+#!/usr/bin/env bash
+# managed-copies 1.0.0
+#
+# Keeps files that a project copies from another repository tied to that repository: which version they came from,
+# whether someone changed them here, and how to bring in a newer version without losing those changes.
+#
+#   managed-copies add NAME SOURCE PATH --version TAG (--to DEST | --fetched) [--adopt]
+#   managed-copies check [NAME ...] [--remote]
+#   managed-copies update [NAME ...] [--version TAG] [--conflicts]
+#   managed-copies diff NAME
+#   managed-copies accept NAME
+#   managed-copies remove NAME [--keep-files]
+#   managed-copies sync [NAME ...]
+#   managed-copies path NAME [--local SOURCE=DIR]
+#   managed-copies env [NAME ...] [--local SOURCE=DIR]
+#   managed-copies version | help
+#
+# Every command takes --root DIR, the project folder. Without it that is the nearest folder upward that has a
+# managed-copies.lock, or for the first add the top of the git repository.
+#
+# Exit codes: 0 done or clean. 1 a copy was changed, is incomplete or is behind. 2 the command could not run, which
+# includes having nothing to check. 3 an update met changes it could not merge.
+#
+# Needs bash 3.2 or later and git 2.26 or later. Nothing else has to be installed in the project.
+set -euo pipefail
+
+readonly PROGRAM_VERSION=1.0.0
+readonly LOCK_NAME=managed-copies.lock
+readonly LOCK_HEADER='# managed-copies lock, format 1'
+readonly FETCHED_FOLDER=.managed-copies
+
+# A git hook exports these for its own repository, and they would point every git call here at it.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_PREFIX
+export GIT_TERMINAL_PROMPT=0
+
+work=
+staged=
+# shellcheck disable=SC2317,SC2329 # the EXIT trap calls it
+cleanup() {
+  if [ -n "$staged" ]; then rm -rf "${staged:?}"; fi
+  if [ -n "$work" ]; then rm -rf "${work:?}"; fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+note() { echo "managed-copies: $*" >&2; }
+die() { note "$*"; exit 2; }
+
+usage() { awk 'NR > 3 && !/^#/ { exit } NR > 3 { sub(/^# ?/, ""); print }' "$0"; }
+
+# Names and paths
+
+check_name() {
+  case "$1" in
+    [abcdefghijklmnopqrstuvwxyz]*) ;;
+    *) die "a copy's name starts with a lowercase letter: '$1'" ;;
+  esac
+  case "$1" in
+    *[!abcdefghijklmnopqrstuvwxyz0123456789._-]*) die "a copy's name holds lowercase letters, digits, dots, dashes and underscores: '$1'" ;;
+  esac
+}
+
+# A path that stays inside the folder it is joined to, on every system git runs on.
+is_relative_path() {
+  case "$1" in
+    '' | /* | */ | -* | ' '* | *' ' | *//* | *\\* | *\"* | *[[:cntrl:]]*) return 1 ;;
+  esac
+  case "/$1/" in
+    */../* | */./* | */.[gG][iI][tT]/*) return 1 ;;
+  esac
+}
+
+is_commit() {
+  case "$1" in *[!0-9a-f]*) return 1 ;; esac
+  [ ${#1} -eq 40 ]
+}
+
+# owner/repo means GitHub. Anything else is a URL that git understands.
+expand_source() {
+  local source=$1
+  case "$source" in
+    -*) die "not a repository: '$source'" ;;
+    http://*@* | https://*@*) die "the URL carries a user name or a token, and the lock file is committed. Leave it out and let git's own sign-in answer" ;;
+    *://* | *@*:*) ;;
+    */*/* | */ | /* | .*) die "'$source' is a folder on this machine. Give a URL (file:///... for a local one) or owner/repo" ;;
+    */*) source=https://github.com/${source%.git}.git ;;
+    *) die "not a repository: '$source'. Give a URL or owner/repo" ;;
+  esac
+  case "$source" in *[[:space:]]*) die "the repository URL has a space in it: '$source'" ;; esac
+  printf '%s\n' "$source"
+}
+
+check_version_name() {
+  case "$1" in
+    '' | -* | *[!A-Za-z0-9._@/+-]*) die "not a tag, branch or commit: '$1'" ;;
+  esac
+}
+
+# The lock. While a command runs, each copy is a folder $work/copies/NAME with one small file per field:
+# source, path, version, commit, one of to, into and fetched, files ("mode blob name" lines) and kept ("blob name" lines).
+
+field() { cat "$work/copies/$1/$2"; }
+has_field() { [ -e "$work/copies/$1/$2" ]; }
+set_field() { printf '%s\n' "$3" >"$work/copies/$1/$2"; }
+
+start_copy() {
+  mkdir "$work/copies/$1"
+  : >"$work/copies/$1/files"
+  : >"$work/copies/$1/kept"
+  printf '%s\n' "$1" >>"$work/order"
+}
+
+lock_error() { die "$LOCK_NAME line $1: $2. If a merge left this, take one side whole and run check"; }
+
+read_lock() {
+  local line key value name='' number=0 mode blob file
+  [ -f "$root/$LOCK_NAME" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    number=$((number + 1))
+    if [ "$number" -eq 1 ]; then
+      case "$line" in
+        "$LOCK_HEADER"*) continue ;;
+        *) die "$LOCK_NAME does not start with '$LOCK_HEADER': another program or a newer version wrote it" ;;
+      esac
+    fi
+    case "$line" in '' | '#'*) continue ;; esac
+    line=${line#  }
+    key=${line%% *}
+    value=
+    if [ "$key" != "$line" ]; then value=${line#* }; fi
+    if [ "$key" = copy ]; then
+      name=$value
+      check_name "$name"
+      [ ! -e "$work/copies/$name" ] || lock_error "$number" "$name is listed twice"
+      start_copy "$name"
+      continue
+    fi
+    [ -n "$name" ] || lock_error "$number" "'$key' before the first copy"
+    case "$key" in
+      source) expand_source "$value" >"$work/copies/$name/source" ;;
+      version) check_version_name "$value"; set_field "$name" version "$value" ;;
+      commit) is_commit "$value" || lock_error "$number" "not a commit"; set_field "$name" commit "$value" ;;
+      path | to | into)
+        is_relative_path "$value" || lock_error "$number" "'$value' is not a path inside the project"
+        set_field "$name" "$key" "$value"
+        ;;
+      fetched)
+        case "$value" in file | folder) ;; *) lock_error "$number" "fetched is a file or a folder, not '$value'" ;; esac
+        set_field "$name" fetched "$value"
+        ;;
+      file)
+        mode=${value%% *} file=${value#* }
+        blob=${file%% *} file=${file#* }
+        case "$mode" in 100644 | 100755) ;; *) lock_error "$number" "not a file mode: '$mode'" ;; esac
+        is_commit "$blob" || lock_error "$number" "not a file hash"
+        is_relative_path "$file" || lock_error "$number" "'$file' is not a path inside the copy"
+        printf '%s %s %s\n' "$mode" "$blob" "$file" >>"$work/copies/$name/files"
+        ;;
+      kept)
+        blob=${value%% *} file=${value#* }
+        is_commit "$blob" || lock_error "$number" "not a file hash"
+        is_relative_path "$file" || lock_error "$number" "'$file' is not a path inside the copy"
+        printf '%s %s\n' "$blob" "$file" >>"$work/copies/$name/kept"
+        ;;
+      *) lock_error "$number" "unknown word '$key'" ;;
+    esac
+  done <"$root/$LOCK_NAME"
+  while read -r name; do
+    for key in source path version commit; do
+      has_field "$name" "$key" || die "$LOCK_NAME: $name has no $key"
+    done
+    has_field "$name" to || has_field "$name" into || has_field "$name" fetched || die "$LOCK_NAME: $name has no place to go"
+    [ -s "$work/copies/$name/files" ] || die "$LOCK_NAME: $name lists no files"
+  done <"$work/order"
+}
+
+write_lock() {
+  local name key
+  {
+    printf '%s. Commit this file. managed-copies writes it.\n' "$LOCK_HEADER"
+    while read -r name; do
+      printf '\ncopy %s\n' "$name"
+      for key in source path to into fetched version commit; do
+        if has_field "$name" "$key"; then printf '  %s %s\n' "$key" "$(field "$name" "$key")"; fi
+      done
+      sed 's/^/  file /' "$work/copies/$name/files"
+      sed 's/^/  kept /' "$work/copies/$name/kept"
+    done <"$work/order"
+  } >"$work/lock"
+  write_file "$work/lock" "$LOCK_NAME" 100644
+}
+
+# Sets $copies to the names given, or to every name in the lock.
+choose_copies() {
+  local name
+  if [ $# -eq 0 ]; then
+    [ -s "$work/order" ] || die "nothing to work on: $root has no $LOCK_NAME with a copy in it"
+    copies=$(cat "$work/order")
+    return
+  fi
+  copies=
+  for name in "$@"; do
+    check_name "$name"
+    [ -d "$work/copies/$name" ] || die "$LOCK_NAME has no copy named '$name'"
+    copies="$copies$name"$'\n'
+  done
+  copies=${copies%$'\n'}
+}
+
+# The source repositories. Each URL gets one bare repository in $work, with only the commits a command asks for.
+
+# Sets $repo.
+open_source() {
+  repo=$work/sources/$(printf '%s' "$1" | git -C "$work" hash-object --stdin)
+  if [ ! -d "$repo" ]; then git init -q --bare "$repo"; fi
+}
+
+# Sets $refs to a file with the source's tags and branches, one "commit ref" line each.
+list_refs() {
+  open_source "$1"
+  refs=$repo/listed-refs
+  if [ -f "$refs" ]; then return; fi
+  git ls-remote --tags --heads "$1" >"$refs.part" </dev/null || die "could not read $1"
+  tr '\t' ' ' <"$refs.part" >"$refs"
+}
+
+ref_commit() { awk -v ref="$2" '$2 == ref { print $1; exit }' "$1"; }
+
+# Sets $resolved to the commit that a tag, branch or commit names. Empty when there is none.
+resolve_version() {
+  local ref
+  resolved=
+  if is_commit "$2"; then resolved=$2; return; fi
+  list_refs "$1"
+  for ref in "refs/tags/$2^{}" "refs/tags/$2" "refs/heads/$2"; do
+    resolved=$(ref_commit "$refs" "$ref")
+    if [ -n "$resolved" ]; then return; fi
+  done
+}
+
+is_tag() { list_refs "$1"; [ -n "$(ref_commit "$refs" "refs/tags/$2")" ]; }
+
+# Sets $newest to the highest release tag that differs from this one only in its number. For a branch or a commit it is empty.
+newest_tag() {
+  local prefix number
+  newest=
+  number=$(printf ' %s\n' "$2" | sed -n 's/^.*[^0-9.]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
+  if [ -z "$number" ]; then return; fi
+  prefix=${2%"$number"}
+  list_refs "$1"
+  number=$(awk -v prefix="refs/tags/$prefix" '
+    index($2, prefix) == 1 {
+      number = substr($2, length(prefix) + 1)
+      if (number ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) print number
+    }' "$refs" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+  if [ -n "$number" ]; then newest=$prefix$number; fi
+}
+
+fetch_commit() {
+  open_source "$1"
+  if git -C "$repo" cat-file -e "$2^{commit}" 2>/dev/null; then return; fi
+  git -C "$repo" fetch -q --depth 1 --no-tags "$1" "$2" </dev/null || die "could not fetch $2 from $1"
+}
+
+# Writes "mode blob name" for every file at PATH in a commit. For a single file the name is its own.
+# Sets $shape to file or folder.
+list_source_files() {
+  local source=$1 commit=$2 path=$3 out=$4 entry mode blob file rest
+  fetch_commit "$source" "$commit"
+  : >"$out"
+  shape=folder
+  git -C "$repo" ls-tree -r -z --full-tree "$commit" -- "$path" >"$work/tree"
+  while IFS= read -r -d '' entry; do
+    rest=${entry%%$'\t'*} file=${entry#*$'\t'}
+    mode=${rest%% *} blob=${rest##* }
+    if [ "$file" = "$path" ]; then shape=file file=${path##*/}; else file=${file#"$path"/}; fi
+    case "$mode" in
+      100644 | 100755) ;;
+      120000) die "$path/$file is a symbolic link, which a copy cannot hold" ;;
+      *) die "$path/$file is a submodule, which a copy cannot hold" ;;
+    esac
+    is_relative_path "$file" || die "$path has a file name that a copy cannot hold: '$file'"
+    printf '%s %s %s\n' "$mode" "$blob" "$file" >>"$out"
+  done <"$work/tree"
+  [ -s "$out" ] || die "$source has no $path at $commit"
+}
+
+read_blob() { git -C "$repo" cat-file blob "$1" >"$2"; }
+
+# The files in the project
+
+# Sets $dest to a file of a copy, from the project folder.
+set_dest() {
+  if has_field "$1" to; then dest=$(field "$1" to); else dest=$(field "$1" into)/$2; fi
+}
+
+# Finds NAME in a "mode blob name" list. Sets $found_mode and $found_blob.
+find_file() {
+  local mode blob file
+  while read -r mode blob file; do
+    if [ "$file" = "$2" ]; then found_mode=$mode found_blob=$blob; return 0; fi
+  done <"$1"
+  found_mode='' found_blob=''
+  return 1
+}
+
+# Nothing is read or written through a symbolic link, because it can point out of the project.
+refuse_links() {
+  local rest=$1/ part cursor=$root
+  while [ -n "$rest" ]; do
+    part=${rest%%/*} rest=${rest#*/}
+    cursor=$cursor/$part
+    [ ! -L "$cursor" ] || die "$1 goes through a symbolic link"
+  done
+}
+
+# Puts a file in place with one rename, so a stopped run never leaves half a file.
+write_file() {
+  local from=$1 dest=$2 mode=$3 parent
+  refuse_links "$dest"
+  [ ! -d "$root/$dest" ] || die "$dest is a folder here"
+  parent=$root/$dest
+  parent=${parent%/*}
+  mkdir -p "$parent"
+  staged=$parent/.managed-copies-$$
+  cp "$from" "$staged"
+  if [ "$mode" = 100755 ]; then chmod 755 "$staged"; else chmod 644 "$staged"; fi
+  mv -f "$staged" "$root/$dest"
+  staged=
+}
+
+# Deletes a file, then the folders that it leaves empty.
+delete_file() {
+  local dest=$1 folder=$1
+  refuse_links "$dest"
+  rm -f "${root:?}/${dest:?}"
+  while case "$folder" in */*) true ;; *) false ;; esac do
+    folder=${folder%/*}
+    rmdir "${root:?}/${folder:?}" 2>/dev/null || return 0
+  done
+}
+
+# Hashes the files listed on stdin, relative to a folder, as "raw clean name" lines. Raw is the file's bytes. Clean is
+# what git would commit for them, so a Windows checkout with CRLF line endings still counts as unchanged.
+hash_files() {
+  local folder=$1
+  cat >"$work/names"
+  if [ ! -s "$work/names" ]; then return; fi
+  (cd "$folder" && GIT_DIR="$work/hashing.git" git hash-object --no-filters --stdin-paths) <"$work/names" >"$work/raw"
+  (cd "$folder" && git hash-object --stdin-paths) <"$work/names" >"$work/clean" 2>/dev/null || cp "$work/raw" "$work/clean"
+  paste -d ' ' "$work/raw" "$work/clean" "$work/names"
+}
+
+# Files in a copied folder that the source does not have. Files git ignores do not count, nor do the .uid and .import
+# files that Godot writes beside an addon's own.
+list_extras() {
+  local name=$1 folder file
+  has_field "$name" into || return 0
+  folder=$(field "$name" into)
+  [ -d "$root/$folder" ] || return 0
+  (cd "$root/$folder" && find . \( -type f -o -type l \) -print) | sed 's|^\./||' | sort >"$work/present"
+  (cd "$root/$folder" && git check-ignore --stdin) <"$work/present" >"$work/ignored" 2>/dev/null || true
+  while IFS= read -r file; do
+    if find_file "$work/copies/$name/files" "$file"; then continue; fi
+    case "$file" in *.uid | *.import) continue ;; esac
+    if grep -qxF -- "$file" "$work/ignored"; then continue; fi
+    is_relative_path "$file" || die "$folder has a file name that this script cannot handle: '$file'"
+    printf '%s\n' "$file"
+  done <"$work/present"
+}
+
+# Writes two lists for a copy: here, a "raw clean name" line for each of its files that exists, and extras.
+scan_copy() {
+  local name=$1 copy=$work/copies/$1 mode blob file dest
+  list_extras "$name" >"$copy/extras"
+  while read -r mode blob file; do printf '%s\n' "$file"; done <"$copy/files" >"$work/scan"
+  cat "$copy/extras" >>"$work/scan"
+  : >"$work/scan-links"
+  : >"$work/scan-names"
+  : >"$work/scan-paths"
+  while IFS= read -r file; do
+    set_dest "$name" "$file"
+    if [ -L "$root/$dest" ]; then
+      printf 'link link %s\n' "$file" >>"$work/scan-links"
+    elif [ -f "$root/$dest" ]; then
+      printf '%s\n' "$file" >>"$work/scan-names"
+      printf '%s\n' "$dest" >>"$work/scan-paths"
+    fi
+  done <"$work/scan"
+  hash_files "$root" <"$work/scan-paths" >"$work/scan-hashed"
+  cut -d ' ' -f 1,2 "$work/scan-hashed" | paste -d ' ' - "$work/scan-names" >"$copy/here"
+  cat "$work/scan-links" >>"$copy/here"
+}
+
+# Sets $here_raw and $here_clean for a file of a scanned copy.
+find_here() {
+  local raw clean file
+  while read -r raw clean file; do
+    if [ "$file" = "$2" ]; then here_raw=$raw here_clean=$clean; return 0; fi
+  done <"$work/copies/$1/here"
+  here_raw='' here_clean=''
+  return 1
+}
+
+here_is() { [ "$here_raw" = "$1" ] || [ "$here_clean" = "$1" ]; }
+
+is_kept() {
+  local blob file
+  while read -r blob file; do
+    if [ "$file" = "$2" ] && here_is "$blob"; then return 0; fi
+  done <"$work/copies/$1/kept"
+  return 1
+}
+
+# Writes $work/changes: a "state name" line for each file that is not as the source has it.
+list_changes() {
+  local name=$1 mode blob file dest
+  scan_copy "$name"
+  : >"$work/changes"
+  while read -r mode blob file; do
+    set_dest "$name" "$file"
+    if ! find_here "$name" "$file"; then
+      echo "missing $file"
+    elif ! here_is "$blob"; then
+      if is_kept "$name" "$file"; then echo "accepted $file"; else echo "edited $file"; fi
+    elif [ "$mode" = 100755 ] && [ ! -x "$root/$dest" ]; then
+      echo "not-executable $file"
+    fi
+  done <"$work/copies/$name/files" >>"$work/changes"
+  while IFS= read -r file; do
+    find_here "$name" "$file"
+    if is_kept "$name" "$file"; then echo "accepted $file"; else echo "added $file"; fi
+  done <"$work/copies/$name/extras" >>"$work/changes"
+}
+
+# Fetched copies live outside git, in one folder per commit, so a new lock never meets an old copy's files.
+
+# Sets $fetched to the folder.
+set_fetched_folder() {
+  local commit
+  commit=$(field "$1" commit)
+  fetched=$FETCHED_FOLDER/$1-${commit:0:12}
+}
+
+fetched_is_whole() {
+  local list=$work/copies/$1/files raw clean file mode blob count=0
+  while read -r mode blob file; do
+    [ -f "$root/$fetched/$file" ] || return 1
+    printf '%s\n' "$file"
+  done <"$list" >"$work/fetched-names"
+  hash_files "$root/$fetched" <"$work/fetched-names" >"$work/fetched-here"
+  while read -r raw clean file; do
+    find_file "$list" "$file" || return 1
+    [ "$raw" = "$found_blob" ] || return 1
+    count=$((count + 1))
+  done <"$work/fetched-here"
+  [ "$count" -gt 0 ]
+}
+
+fetch_copy() {
+  local name=$1 source commit mode blob file
+  set_fetched_folder "$name"
+  refuse_links "$fetched"
+  if [ -d "$root/$fetched" ]; then
+    fetched_is_whole "$name" || die "$fetched was changed after it was fetched. Delete that folder and run this again"
+    return
+  fi
+  source=$(field "$name" source)
+  commit=$(field "$name" commit)
+  note "fetching $name $(field "$name" version)"
+  fetch_commit "$source" "$commit"
+  mkdir -p "$root/$FETCHED_FOLDER"
+  if [ ! -f "$root/$FETCHED_FOLDER/.gitignore" ]; then printf '*\n' >"$root/$FETCHED_FOLDER/.gitignore"; fi
+  staged=$root/$FETCHED_FOLDER/.part-$$
+  mkdir "$staged"
+  while read -r mode blob file; do
+    case "$file" in */*) mkdir -p "$staged/${file%/*}" ;; esac
+    read_blob "$blob" "$staged/$file" || die "$source does not hold $file as the lock lists it"
+    if [ "$mode" = 100755 ]; then chmod 755 "$staged/$file"; fi
+  done <"$work/copies/$name/files"
+  # Two builds can fetch at the same time. The one that comes second keeps the first one's folder.
+  if [ -d "$root/$fetched" ]; then rm -rf "${staged:?}"; else mv "$staged" "$root/$fetched"; fi
+  staged=
+}
+
+# Commands
+
+command_add() {
+  [ $# -eq 3 ] || die "usage: add NAME SOURCE PATH --version TAG (--to DEST | --fetched) [--adopt]"
+  local name=$1 source path=$3 other theirs state mode blob file dest key differ=''
+  check_name "$name"
+  [ ! -d "$work/copies/$name" ] || die "$name is already in $LOCK_NAME. Use update"
+  source=$(expand_source "$2")
+  is_relative_path "$path" || die "not a path inside the repository: '$path'"
+  [ -n "$opt_version" ] || die "say which version: --version TAG"
+  check_version_name "$opt_version"
+  if [ "$opt_fetched" = yes ]; then
+    if [ -n "$opt_to" ] || [ "$opt_adopt" = yes ]; then die "--fetched goes without --to and --adopt"; fi
+  else
+    [ -n "$opt_to" ] || die "say where it goes: --to DEST, or --fetched"
+  fi
+  resolve_version "$source" "$opt_version"
+  [ -n "$resolved" ] || die "$source has no tag or branch named $opt_version"
+
+  start_copy "$name"
+  set_field "$name" source "$source"
+  set_field "$name" path "$path"
+  set_field "$name" version "$opt_version"
+  set_field "$name" commit "$resolved"
+  list_source_files "$source" "$resolved" "$path" "$work/copies/$name/files"
+  if [ "$opt_fetched" = yes ]; then
+    set_field "$name" fetched "$shape"
+    fetch_copy "$name"
+    write_lock
+    echo "$name $opt_version is in $fetched"
+    return
+  fi
+
+  if [ "$shape" = file ]; then
+    case "$opt_to" in */) opt_to=$opt_to${path##*/} ;; esac
+    key=to
+  else
+    opt_to=${opt_to%/}
+    key=into
+  fi
+  is_relative_path "$opt_to" || die "not a path inside the project: '$opt_to'"
+  set_field "$name" "$key" "$opt_to"
+  while read -r other; do
+    if [ "$other" = "$name" ]; then continue; fi
+    for key in to into; do
+      if ! has_field "$other" "$key"; then continue; fi
+      theirs=$(field "$other" "$key")
+      case "$theirs/" in "$opt_to"/*) die "$opt_to already holds the copy $other" ;; esac
+      case "$opt_to/" in "$theirs"/*) die "$opt_to is inside the copy $other" ;; esac
+    done
+  done <"$work/order"
+  refuse_links "$opt_to"
+
+  list_changes "$name"
+  while read -r state file; do
+    set_dest "$name" "$file"
+    case "$state" in
+      edited) differ="$differ  differs: $dest"$'\n' ;;
+      added) differ="$differ  not in the source: $dest"$'\n' ;;
+    esac
+  done <"$work/changes"
+  if [ -n "$differ" ] && [ "$opt_adopt" = no ]; then
+    printf '%s' "$differ" >&2
+    die "these files are already here and are not what $opt_version has. --adopt keeps them as local changes to that version"
+  fi
+  while read -r mode blob file; do
+    if find_here "$name" "$file"; then continue; fi
+    set_dest "$name" "$file"
+    read_blob "$blob" "$work/new"
+    write_file "$work/new" "$dest" "$mode"
+  done <"$work/copies/$name/files"
+  write_lock
+  echo "$name $opt_version is in $opt_to"
+}
+
+# Sets $behind to a sentence when the source has something newer than the lock, and $moved when the version now names
+# something else than it did when it was copied.
+look_at_source() {
+  local source version commit
+  behind='' moved=''
+  source=$(field "$1" source)
+  version=$(field "$1" version)
+  commit=$(field "$1" commit)
+  if is_commit "$version"; then return; fi
+  resolve_version "$source" "$version"
+  if [ -z "$resolved" ]; then
+    moved="$version is gone from $source"
+  elif [ "$resolved" != "$commit" ]; then
+    if is_tag "$source" "$version"; then
+      moved="the tag $version names another commit than the lock"
+    else
+      list_source_files "$source" "$resolved" "$(field "$1" path)" "$work/newer"
+      cmp -s "$work/newer" "$work/copies/$1/files" || behind="$version has newer files"
+    fi
+  fi
+  newest_tag "$source" "$version"
+  if [ -n "$newest" ] && [ "$newest" != "$version" ]; then behind="$newest is out"; fi
+}
+
+command_check() {
+  local name state file dest problems total=0 bad=0
+  choose_copies "$@"
+  while read -r name; do
+    total=$((total + 1))
+    problems=
+    if has_field "$name" fetched; then
+      set_fetched_folder "$name"
+      if [ ! -d "$root/$fetched" ]; then
+        problems="  not fetched yet: run sync"$'\n'
+      elif ! fetched_is_whole "$name"; then
+        problems="  changed after it was fetched: $fetched"$'\n'
+      fi
+    else
+      list_changes "$name"
+      while read -r state file; do
+        set_dest "$name" "$file"
+        if [ "$state" = accepted ]; then
+          note "$name: accepted local change in $dest"
+        else
+          problems="$problems  ${state/-/ }: $dest"$'\n'
+        fi
+      done <"$work/changes"
+    fi
+    if [ "$opt_remote" = yes ]; then
+      look_at_source "$name"
+      if [ -n "$behind" ]; then problems="$problems  behind: $behind"$'\n'; fi
+      if [ -n "$moved" ]; then problems="$problems  moved: $moved"$'\n'; fi
+    fi
+    if [ -z "$problems" ]; then
+      printf 'ok    %s %s\n' "$name" "$(field "$name" version)"
+    else
+      bad=$((bad + 1))
+      printf 'FAIL  %s %s\n%s' "$name" "$(field "$name" version)" "$problems"
+    fi
+  done <<<"$copies"
+  if [ "$bad" -eq 0 ]; then return; fi
+  note "$bad of $total copies need a look"
+  exit 1
+}
+
+# Merges a file that changed here and in the source into $work/merged. Sets $merge to clean, overlap (the file then
+# holds markers) or impossible.
+merge_file() {
+  local from=$1 base=$2 new=$3 version=$4 status=0
+  read_blob "$base" "$work/base"
+  read_blob "$new" "$work/new"
+  drop_carriage_returns "$from" "$work/base" "$work/ours"
+  git merge-file -p -q -L 'this project' -L 'the old version' -L "$version" \
+    "$work/ours" "$work/base" "$work/new" >"$work/merged" 2>/dev/null || status=$?
+  if [ "$status" -eq 0 ]; then merge=clean; elif [ "$status" -lt 128 ]; then merge=overlap; else merge=impossible; fi
+}
+
+# Copies a file. A Windows checkout may have given it CRLF line endings that the source does not have, and those go.
+drop_carriage_returns() {
+  local from=$1 source_file=$2 out=$3
+  if grep -q $'\r' "$from" && ! grep -q $'\r' "$source_file"; then tr -d '\r' <"$from" >"$out"; else cp "$from" "$out"; fi
+}
+
+# Adds a file to the plan of an update. The plan is carried out only when every file of the copy has an answer.
+plan_write() {
+  planned=$((planned + 1))
+  cp "$1" "$work/plan-$planned"
+  printf 'write %s %s %s\n' "$2" "$work/plan-$planned" "$3" >>"$work/plan"
+}
+
+# Moves one copy to another version. Sets $outcome to done, stopped (nothing was changed) or marked.
+update_copy() {
+  local name=$1 version=$2 commit=$3 copy=$work/copies/$1 source old_version old_shape
+  local mode blob file dest old_blob old_mode action staged_file clashes='' marked=''
+  source=$(field "$name" source)
+  old_version=$(field "$name" version)
+  scan_copy "$name"
+  fetch_commit "$source" "$(field "$name" commit)"
+  list_source_files "$source" "$commit" "$(field "$name" path)" "$work/next"
+  old_shape=folder
+  if has_field "$name" to; then old_shape='file'; fi
+  [ "$shape" = "$old_shape" ] || die "$name: $(field "$name" path) is a $shape at $version and was a $old_shape. Remove the copy and add it again"
+  : >"$work/plan"
+  : >"$work/report"
+  cp "$copy/kept" "$work/next-kept"
+  planned=0
+  while read -r mode blob file; do
+    set_dest "$name" "$file"
+    old_blob='' old_mode=$mode
+    if find_file "$copy/files" "$file"; then old_blob=$found_blob old_mode=$found_mode; fi
+    if ! find_here "$name" "$file"; then
+      read_blob "$blob" "$work/new"
+      plan_write "$work/new" "$mode" "$file"
+      echo "  added: $dest" >>"$work/report"
+    elif here_is "$blob"; then
+      drop_kept "$file"
+      if [ "$mode" != "$old_mode" ]; then printf 'mode %s - %s\n' "$mode" "$file" >>"$work/plan"; fi
+    elif [ -z "$old_blob" ]; then
+      clashes="$clashes  $dest is already here and $version brings its own"$'\n'
+    elif here_is "$old_blob"; then
+      read_blob "$blob" "$work/new"
+      plan_write "$work/new" "$mode" "$file"
+      echo "  updated: $dest" >>"$work/report"
+    elif [ "$old_blob" = "$blob" ]; then
+      echo "  left as it is here: $dest" >>"$work/report"
+    elif [ "$here_raw" = link ]; then
+      clashes="$clashes  $dest is a symbolic link here"$'\n'
+    else
+      merge_file "$root/$dest" "$old_blob" "$blob" "$version"
+      if [ "$merge" = impossible ]; then
+        clashes="$clashes  $dest changed on both sides and is not text"$'\n'
+      elif [ "$merge" = overlap ] && [ "$opt_conflicts" = no ]; then
+        clashes="$clashes  $dest changed here and in $version, on the same lines"$'\n'
+      else
+        plan_write "$work/merged" "$mode" "$file"
+        echo "  merged with the change here: $dest" >>"$work/report"
+        if [ "$merge" = overlap ]; then
+          marked="$marked  $dest"$'\n'
+        elif is_kept "$name" "$file"; then
+          # An accepted change stays accepted once it is merged. One that was never accepted still shows in check.
+          drop_kept "$file"
+          printf '%s %s\n' "$(GIT_DIR="$work/hashing.git" git hash-object --no-filters "$work/merged")" "$file" >>"$work/next-kept"
+        fi
+      fi
+    fi
+  done <"$work/next"
+  while read -r mode blob file; do
+    if find_file "$work/next" "$file"; then continue; fi
+    if ! find_here "$name" "$file"; then continue; fi
+    set_dest "$name" "$file"
+    if here_is "$blob"; then
+      printf 'delete - - %s\n' "$file" >>"$work/plan"
+      echo "  removed: $dest" >>"$work/report"
+    else
+      clashes="$clashes  $dest changed here and is gone in $version"$'\n'
+    fi
+  done <"$copy/files"
+  if [ -n "$clashes" ]; then
+    printf 'STOP  %s stays at %s\n%s' "$name" "$old_version" "$clashes"
+    outcome=stopped
+    return
+  fi
+
+  while read -r action mode staged_file file; do
+    set_dest "$name" "$file"
+    case "$action" in
+      write) write_file "$staged_file" "$dest" "$mode" ;;
+      mode) if [ "$mode" = 100755 ]; then chmod 755 "$root/$dest"; else chmod 644 "$root/$dest"; fi ;;
+      delete) delete_file "$dest" ;;
+    esac
+  done <"$work/plan"
+  cp "$work/next" "$copy/files"
+  cp "$work/next-kept" "$copy/kept"
+  set_field "$name" version "$version"
+  set_field "$name" commit "$commit"
+  write_lock
+  printf '%s  %s -> %s\n' "$name" "$old_version" "$version"
+  cat "$work/report"
+  outcome=finished
+  if [ -n "$marked" ]; then
+    printf 'STOP  %s: resolve the marked lines in\n%s' "$name" "$marked"
+    outcome=marked
+  fi
+}
+
+# Takes a file out of the list of accepted changes that an update writes.
+drop_kept() {
+  local blob file
+  while read -r blob file; do
+    if [ "$file" != "$1" ]; then printf '%s %s\n' "$blob" "$file"; fi
+  done <"$work/next-kept" >"$work/kept-without"
+  cp "$work/kept-without" "$work/next-kept"
+}
+
+command_update() {
+  local name source version old_version commit unfinished=no
+  if [ -n "$opt_version" ] && [ $# -ne 1 ]; then die "--version goes with one name"; fi
+  choose_copies "$@"
+  while read -r name; do
+    source=$(field "$name" source)
+    old_version=$(field "$name" version)
+    version=$opt_version
+    if [ -n "$version" ]; then
+      check_version_name "$version"
+    elif is_commit "$old_version"; then
+      echo "$name stays at commit ${old_version:0:12}. Move it with --version"
+      continue
+    else
+      newest_tag "$source" "$old_version"
+      version=${newest:-$old_version}
+    fi
+    resolve_version "$source" "$version"
+    commit=$resolved
+    [ -n "$commit" ] || die "$source has no tag or branch named $version"
+    if [ "$version" = "$old_version" ]; then
+      if [ "$commit" = "$(field "$name" commit)" ]; then
+        echo "$name is at $version"
+        continue
+      fi
+      if [ -z "$opt_version" ] && is_tag "$source" "$version"; then
+        die "$name: the tag $version names another commit than the lock. If that is right, run update $name --version $version"
+      fi
+    fi
+    if has_field "$name" fetched; then
+      list_source_files "$source" "$commit" "$(field "$name" path)" "$work/copies/$name/files"
+      set_field "$name" fetched "$shape"
+      set_field "$name" version "$version"
+      set_field "$name" commit "$commit"
+      fetch_copy "$name"
+      write_lock
+      echo "$name  $old_version -> $version"
+      continue
+    fi
+    update_copy "$name" "$version" "$commit"
+    if [ "$outcome" != finished ]; then unfinished=yes; fi
+  done <<<"$copies"
+  if [ "$unfinished" = no ]; then return; fi
+  note "the files above need a person. update --conflicts writes both versions into a text file, with markers"
+  exit 3
+}
+
+# Prints the local changes as a patch against the source repository, so a fix made here can go back there.
+command_diff() {
+  [ $# -eq 1 ] || die "usage: diff NAME"
+  local name=$1 state file dest source_path old_label new_label status
+  choose_copies "$name"
+  ! has_field "$name" fetched || die "$name is fetched, so it holds no local changes"
+  list_changes "$name"
+  if ! grep -Eq '^(edited|accepted|added|missing) ' "$work/changes"; then return; fi
+  fetch_commit "$(field "$name" source)" "$(field "$name" commit)"
+  while read -r state file; do
+    if [ "$state" = not-executable ]; then continue; fi
+    set_dest "$name" "$file"
+    [ ! -L "$root/$dest" ] || die "$dest is a symbolic link"
+    source_path=$(field "$name" path)
+    if has_field "$name" into; then source_path=$source_path/$file; fi
+    old_label=a/$source_path new_label=b/$source_path status=0
+    : >"$work/base"
+    : >"$work/ours"
+    if find_file "$work/copies/$name/files" "$file"; then read_blob "$found_blob" "$work/base"; else old_label=/dev/null; fi
+    if [ "$state" = missing ]; then new_label=/dev/null; else drop_carriage_returns "$root/$dest" "$work/base" "$work/ours"; fi
+    diff -u -L "$old_label" -L "$new_label" "$work/base" "$work/ours" || status=$?
+    [ "$status" -le 1 ] || die "diff could not compare $dest"
+  done <"$work/changes"
+  exit 1
+}
+
+command_accept() {
+  [ $# -eq 1 ] || die "usage: accept NAME"
+  local name=$1 state file count=0
+  choose_copies "$name"
+  ! has_field "$name" fetched || die "$name is fetched, so it cannot hold local changes. Copy it with --to instead"
+  list_changes "$name"
+  : >"$work/kept"
+  while read -r state file; do
+    case "$state" in
+      missing | not-executable) die "$file is ${state/-/ }. Run sync first" ;;
+    esac
+    find_here "$name" "$file"
+    [ "$here_raw" != link ] || die "$file is a symbolic link"
+    printf '%s %s\n' "$here_clean" "$file" >>"$work/kept"
+    count=$((count + 1))
+  done <"$work/changes"
+  [ "$count" -gt 0 ] || die "$name has no local changes to accept"
+  cp "$work/kept" "$work/copies/$name/kept"
+  write_lock
+  echo "$name: accepted the local changes ($count)"
+}
+
+command_remove() {
+  [ $# -eq 1 ] || die "usage: remove NAME [--keep-files]"
+  local name=$1 mode blob file dest
+  choose_copies "$name"
+  if has_field "$name" fetched; then
+    set_fetched_folder "$name"
+    refuse_links "$fetched"
+    rm -rf "${root:?}/${fetched:?}"
+  elif [ "$opt_keep_files" = no ]; then
+    list_changes "$name"
+    if grep -Eq '^(edited|added|accepted) ' "$work/changes"; then
+      die "$name has local changes, which would be lost. --keep-files forgets the copy and leaves its files"
+    fi
+    while read -r mode blob file; do
+      set_dest "$name" "$file"
+      delete_file "$dest"
+    done <"$work/copies/$name/files"
+  fi
+  grep -vxF -- "$name" "$work/order" >"$work/order-next" || true
+  mv "$work/order-next" "$work/order"
+  write_lock
+  echo "$name is no longer a managed copy"
+}
+
+command_sync() {
+  local name state file dest
+  choose_copies "$@"
+  while read -r name; do
+    if has_field "$name" fetched; then
+      fetch_copy "$name"
+      continue
+    fi
+    list_changes "$name"
+    while read -r state file; do
+      set_dest "$name" "$file"
+      case "$state" in
+        missing | not-executable)
+          fetch_commit "$(field "$name" source)" "$(field "$name" commit)"
+          find_file "$work/copies/$name/files" "$file"
+          read_blob "$found_blob" "$work/new"
+          write_file "$work/new" "$dest" "$found_mode"
+          note "restored $dest"
+          ;;
+        *) note "left as it is here: $dest" ;;
+      esac
+    done <"$work/changes"
+  done <<<"$copies"
+}
+
+# Sets $location to the absolute path of a copy, or to its place in a local checkout that --local names.
+locate_copy() {
+  local name=$1 source folder path
+  path=$(field "$name" path)
+  while read -r source folder; do
+    if [ "$source" != "$(field "$name" source)" ]; then continue; fi
+    location=$folder/$path
+    [ -e "$location" ] || die "the local checkout $folder has no $path, which $name needs"
+    return
+  done <"$work/local-checkouts"
+  if has_field "$name" to; then
+    location=$root/$(field "$name" to)
+  elif has_field "$name" into; then
+    location=$root/$(field "$name" into)
+  else
+    fetch_copy "$name"
+    location=$root/$fetched
+    if [ "$(field "$name" fetched)" = file ]; then location=$location/${path##*/}; fi
+  fi
+  [ -e "$location" ] || die "$location is missing. Run sync"
+}
+
+command_path() {
+  [ $# -eq 1 ] || die "usage: path NAME [--local SOURCE=DIR]"
+  choose_copies "$1"
+  locate_copy "$1"
+  printf '%s\n' "$location"
+}
+
+# One word for a shell, whatever is in it. The replacement is in a variable because bash 3.2 keeps the backslashes of a
+# literal one.
+quote() { local single="'" escaped="'\\''"; printf "'%s'" "${1//$single/$escaped}"; }
+
+# export lines for eval, in bash or zsh. A copy named ps2-pads becomes PS2_PADS.
+command_env() {
+  local name variable
+  choose_copies "$@"
+  while read -r name; do
+    locate_copy "$name"
+    variable=$(printf '%s' "$name" | tr 'abcdefghijklmnopqrstuvwxyz.-' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ__')
+    printf 'export %s=%s\n' "$variable" "$(quote "$location")"
+  done <<<"$copies" >"$work/env"
+  cat "$work/env"
+}
+
+# The command line
+
+find_root() {
+  local folder=$PWD
+  while [ ! -f "$folder/$LOCK_NAME" ]; do
+    if [ -z "$folder" ] || [ "$folder" = / ]; then
+      [ "$1" = add ] || die "no $LOCK_NAME here or in a folder above"
+      git rev-parse --show-toplevel 2>/dev/null || pwd
+      return
+    fi
+    folder=${folder%/*}
+  done
+  printf '%s\n' "$folder"
+}
+
+add_local_checkout() {
+  local source folder
+  case "$1" in *=*) ;; *) die "--local takes SOURCE=DIR" ;; esac
+  source=$(expand_source "${1%%=*}")
+  folder=$(cd "${1#*=}" 2>/dev/null && pwd) || die "--local: no folder ${1#*=}"
+  printf '%s %s\n' "$source" "$folder" >>"$work/local-checkouts"
+}
+
+main() {
+  local command=${1:-} allowed option value=''
+  local opt_version='' opt_to='' opt_root='' opt_fetched=no opt_adopt=no opt_remote=no opt_conflicts=no opt_keep_files=no
+  local arguments=()
+  case "$command" in
+    add) allowed='--version --to --fetched --adopt' ;;
+    check) allowed='--remote' ;;
+    update) allowed='--version --conflicts' ;;
+    remove) allowed='--keep-files' ;;
+    path | env) allowed='--local' ;;
+    diff | accept | sync) allowed='' ;;
+    version) echo "managed-copies $PROGRAM_VERSION"; return ;;
+    help | -h | --help) usage; return ;;
+    '') usage >&2; exit 2 ;;
+    *) die "unknown command '$command'. Run help" ;;
+  esac
+  shift
+  command -v git >/dev/null || die "git is not installed"
+
+  work=$(mktemp -d "${TMPDIR:-/tmp}/managed-copies.XXXXXX")
+  mkdir "$work/copies" "$work/sources"
+  : >"$work/order"
+  : >"$work/local-checkouts"
+  git init -q --bare "$work/hashing.git"
+
+  while [ $# -gt 0 ]; do
+    option=$1
+    shift
+    case "$option" in
+      --*) ;;
+      *) arguments+=("$option"); continue ;;
+    esac
+    case " $allowed --root " in *" $option "*) ;; *) die "$command does not take $option" ;; esac
+    case "$option" in
+      --version | --to | --root | --local)
+        [ $# -gt 0 ] || die "$option needs a value"
+        value=$1
+        shift
+        ;;
+    esac
+    case "$option" in
+      --version) opt_version=$value ;;
+      --to) opt_to=$value ;;
+      --root) opt_root=$value ;;
+      --local) add_local_checkout "$value" ;;
+      --fetched) opt_fetched=yes ;;
+      --adopt) opt_adopt=yes ;;
+      --remote) opt_remote=yes ;;
+      --conflicts) opt_conflicts=yes ;;
+      --keep-files) opt_keep_files=yes ;;
+    esac
+  done
+  if [ -z "$opt_root" ]; then opt_root=$(find_root "$command"); fi
+  root=$(cd "$opt_root" 2>/dev/null && pwd -P) || die "no folder $opt_root"
+
+  read_lock
+  set -- ${arguments[@]+"${arguments[@]}"}
+  case "$command" in
+    add) command_add "$@" ;;
+    check) command_check "$@" ;;
+    update) command_update "$@" ;;
+    diff) command_diff "$@" ;;
+    accept) command_accept "$@" ;;
+    remove) command_remove "$@" ;;
+    sync) command_sync "$@" ;;
+    path) command_path "$@" ;;
+    env) command_env "$@" ;;
+  esac
+}
+
+main "$@"
+exit

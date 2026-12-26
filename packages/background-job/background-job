@@ -4,116 +4,347 @@ set -uo pipefail
 
 usage() {
   cat <<'TEXT'
-Usage: background-job start [-t seconds] name -- command [argument...]
-       background-job start [-t seconds] name < script
+Usage: background-job start [-t seconds] [-i seconds] name -- command [argument...]
+       background-job start [-t seconds] [-i seconds] -e name -- command [argument...] < environment
+       background-job start [-t seconds] [-i seconds] name < script
        background-job wait [-t seconds] [-n lines] name
        background-job status name
-       background-job log [-n lines] name
+       background-job log [-n lines] [-f] name
        background-job stop name
        background-job list
        background-job remove name
+       background-job prune [-d days]
+       background-job --on host action...
 
   start    run a command, or a Bash script from standard input, in the background
              -t  end the job after this long (default: no limit)
+             -i  end the job when it has printed nothing for this long (default: no limit)
+             -e  read KEY=value lines from standard input into the command's environment;
+                 they are never written to a file
   wait     wait for the job, print the end of its log and exit with its status
              -t  give up waiting after this long (default 100); the job keeps running
              -n  how many log lines to print (default 20)
   status   print the state and exit like wait, without waiting
-  stop     end the job and every process in its group
+  log      print the end of the log
+             -n  how many lines to print (default 20)
+             -f  go on printing until the job ends
+  stop     end the job and every process it started
   remove   delete the record of a job that is not running
+  prune    delete the records of jobs that ended more than 7 days ago
+             -d  another number of days; 0 for every job that is not running
+
+  --on host   do it on this host over ssh, where nothing has to be installed
 
 Exit status of wait and status: the job's own when it has finished, 124 when it is
 still running, 125 when it ended without leaving a status, 3 when there is no such job.
-A job ended by its own time limit has the status 124 and the state "timed out".
+A job ended by its own time limit has the status 124 and the state "timed out", and one
+ended by -i has the status 124 and the state "timed out without output".
+With --on, 255 is ssh's own: the host could not be reached.
 Records are kept in $BACKGROUND_JOB_DIR (default ~/.background-jobs).
+$BACKGROUND_JOB_SSH replaces ssh for --on, for example "ssh -p 2222".
 TEXT
 }
 
-root=${BACKGROUND_JOB_DIR:-$HOME/.background-jobs}
+# The command inherits the caller's exported variables, so this script does not assign to a name a caller could have
+# exported: its own start with bj_ wherever the command could see them.
+bj_root=${BACKGROUND_JOB_DIR:-$HOME/.background-jobs}
+bj_host=''
+bj_connected='background-job: connected' # what the other side of a wait over ssh says first
+bj_incoming='' bj_starting=''            # what a start removes when it ends
+bj_looker=new                            # two processes that look at the same job write to files of their own
 
 fail() { printf 'background-job: %s\n' "$2" >&2; exit "$1"; }
 whole() { case $2 in '' | *[!0-9]*) fail 2 "$1 needs a whole number, not '$2'" ;; esac; }
 
-# A process id can be reused, so a process is identified by its id and its start time.
-start_time() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2> /dev/null | tr -s ' ' | sed 's/^ //; s/ $//'; }
+# A process id can be reused, so a process is identified by its id and its start time. A zombie has ended.
+start_time() { LC_ALL=C TZ=UTC0 ps -o stat=,lstart= -p "$1" 2> /dev/null | tr -s ' ' | sed 's/^ //; /^Z/d; s/^[^ ]* //; s/ $//'; }
+
+# Linux counts this from boot, so a clock that is set does not change it. False elsewhere.
+start_ticks() {
+  local line
+  { read -r line < "/proc/$1/stat"; } 2> /dev/null || return 1
+  # shellcheck disable=SC2086
+  set -- ${line##*) }
+  [ $# -ge 20 ] && [ "$1" != Z ] && printf '%s %s\n' "${20}" "$(cat /proc/sys/kernel/random/boot_id 2> /dev/null)"
+}
 
 record() {
   case ${1:-} in
     '') fail 2 'a job name is needed' ;;
     .* | *[!A-Za-z0-9._-]*) fail 2 "'$1' is not a job name: use letters, digits, dot, dash and underscore" ;;
   esac
-  name=$1 job=$root/$1
+  bj_name=$1 bj_job=$bj_root/$1
 }
 
 existing() {
   [ $# -le 1 ] || fail 2 "'$2' is not expected after the job name"
   record "${1:-}"
-  [ -d "$job" ] || fail 3 "there is no job named $name"
+  [ -d "$bj_job" ] || fail 3 "there is no job named $bj_name"
 }
 
 alive() {
   local pid started
   # Another start may be writing the record right now.
-  [ -e "$job/pid" ] || sleep 1
-  read -r pid 2> /dev/null < "$job/pid" || return 1
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do [ ! -e "$bj_job/pid" ] || break; sleep 0.2; done
+  read -r pid 2> /dev/null < "$bj_job/pid" || return 1
   [ -n "$(start_time $$)" ] || fail 1 'ps does not work here, so a job cannot be told from another process'
+  if [ -s "$bj_job/ticks" ]; then
+    [ "$(start_ticks "$pid")" = "$(cat "$bj_job/ticks" 2> /dev/null)" ]
+    return
+  fi
   started=$(start_time "$pid")
-  [ -n "$started" ] && [ "$started" = "$(cat "$job/start" 2> /dev/null)" ]
+  [ -n "$started" ] && [ "$started" = "$(cat "$bj_job/start" 2> /dev/null)" ]
 }
 
 # Sets state and status. The status file is read again after the process is gone, because it may finish in between.
 look() {
-  if [ ! -e "$job/status" ] && alive; then state=running status=124; return; fi
-  if [ -e "$job/status" ]; then
-    read -r status state < "$job/status"
-    state=${state:-finished}
+  if [ ! -e "$bj_job/status" ] && alive; then bj_state=running bj_status=124; return; fi
+  if [ -e "$bj_job/status" ]; then
+    read -r bj_status bj_state < "$bj_job/status"
+    bj_state=${bj_state:-finished}
   else
-    state=died status=125
+    bj_state=died bj_status=125
   fi
 }
 
 describe() {
-  case $state in
-    running) printf '%s: running\n' "$name" ;;
-    died) printf '%s: ended without leaving a status\n' "$name" ;;
-    *) printf '%s: %s, exit %s\n' "$name" "$state" "$status" ;;
+  case $bj_state in
+    running) printf '%s: running\n' "$bj_name" ;;
+    died) printf '%s: ended without leaving a status\n' "$bj_name" ;;
+    *) printf '%s: %s, exit %s\n' "$bj_name" "$bj_state" "$bj_status" ;;
   esac
 }
 
-# Runs as the leader of the job's process group.
-supervise() {
-  job=$1 limit=$2; shift 2
-  finish() { printf '%s\n' "$1" > "$job/status.new" && mv "$job/status.new" "$job/status"; }
-  trap 'ended=stopped' TERM
-  ended=''
-  "$@" < /dev/null &
-  local child=$! timer='' status
-  if [ "$limit" -gt 0 ]; then
-    trap 'ended="timed out"' USR1
-    (trap 'kill $(jobs -p) 2> /dev/null; exit' TERM; sleep "$limit" & wait $!; kill -s USR1 $$) > /dev/null 2>&1 &
-    timer=$!
+# tree_of GROUP CHILD FILE prints "PID<tab>START" for each live process of a job. These are the supervisor's process
+# group, everything that descends from it, and whatever is in FILE from an earlier look and is still the same process.
+# FILE is how a process that moved to a session of its own is still found after its parent has gone. The supervisor,
+# which leads GROUP, and its helpers are left out: they are what descends from it, but not through CHILD, the command.
+# When the supervisor is gone its number may be another's, so GROUP is empty then and FILE alone counts.
+tree_of() {
+  LC_ALL=C TZ=UTC0 ps -A -o pid=,ppid=,pgid=,stat=,lstart= | bj_file=$3 awk -v group="$1" -v child="$2" '
+    function below(first, seen, skip,    queue, last, i, j, count, parts) {
+      queue[last = 1] = first
+      for (i = 1; i <= last; i++) {
+        if (queue[i] in seen) continue
+        seen[queue[i]] = 1
+        count = split(children[queue[i]], parts, " ")
+        for (j = 1; j <= count; j++) if (parts[j] != skip) queue[++last] = parts[j]
+      }
+    }
+    # Linux works a start time out from its clock, so it can move by a second when the clock is corrected.
+    function same_time(a, b,    x, y, apart) {
+      if (a == b) return 1
+      split(a, x, /[ :]/); split(b, y, /[ :]/)
+      apart = (x[4] - y[4]) * 3600 + (x[5] - y[5]) * 60 + x[6] - y[6]
+      return x[2] == y[2] && x[3] == y[3] && x[7] == y[7] && (apart == 1 || apart == -1)
+    }
+    BEGIN { while ((getline line < ENVIRON["bj_file"]) > 0) { split(line, field, "\t"); known[field[1]] = field[2] } }
+    $4 ~ /^Z/ { next }
+    {
+      children[$2] = children[$2] " " $1
+      start[$1] = $5 " " $6 " " $7 " " $8 " " $9
+      if ((group != "" && $3 == group) || (($1 in known) && same_time(known[$1], start[$1]))) member[$1] = 1
+    }
+    END {
+      if (group != "") below(group, own, child)
+      for (pid in member) if (!(pid in own)) below(pid, tree, "")
+      for (pid in tree) if (pid in start) print pid "\t" start[pid]
+    }'
+}
+
+look_at_tree() { tree_of "$@" > "$3.$bj_looker" && mv -f "$3.$bj_looker" "$3"; }
+
+# When a job of 1.0.0 ends, its supervisor reads its script on from byte 7546. If this file has taken the place of that
+# script, that is in the next line, and the one after it ends the supervisor.
+#######################################################################################################################
+[ "${action:-}" != supervise-internal ] || exit 0
+
+# stop_tree GROUP CHILD FILE: TERM once for each process, and KILL after 2 seconds for what is left. CONT lets a paused
+# process see the TERM. False when the processes cannot be listed.
+stop_tree() {
+  local asked=' ' pid pids live late since=$SECONDS
+  while look_at_tree "$@" || return 1; [ -s "$3" ] && [ $((SECONDS - since)) -lt 15 ]; do
+    late=$((SECONDS - since > 2)) pids='' live=$(cut -f 1 "$3" | sort -n)
+    # All at once and mostly parents first, so that a shell does not write in the log that its child was ended.
+    for pid in $live; do
+      if [ "$late" = 0 ]; then
+        case $asked in *" $pid "*) continue ;; esac
+        asked="$asked$pid "
+      fi
+      pids="$pids $pid"
+    done
+    # shellcheck disable=SC2086
+    if [ "$late" = 1 ]; then
+      kill -s KILL $pids 2> /dev/null
+    elif [ -n "$pids" ]; then
+      kill -s TERM $pids 2> /dev/null
+      kill -s CONT $pids 2> /dev/null
+    fi
+    sleep 0.2
+  done
+}
+
+# Becomes the command. Without this script's functions, a command that has the name of one is still the command.
+run_command() {
+  # shellcheck disable=SC2046
+  unset -f $(declare -F | sed -n 's/^declare -f //p')
+  # Last, so that a PATH among them changes where the command is found and nothing else.
+  # shellcheck disable=SC2163
+  if [ ${#bj_environment[@]} -gt 0 ]; then export "${bj_environment[@]}"; fi
+  if [ "$(type -t "$1" 2> /dev/null)" = file ]; then exec "$@"; fi
+  "$@"
+}
+
+# Keeps the list of the job's processes up to date, and ends the job when its log has not grown for bj_idle seconds.
+watch_job() {
+  trap 'kill $(jobs -p) 2> /dev/null; exit' TERM
+  local pause=0.2 size='' now quiet=$SECONDS
+  bj_looker=watched
+  while kill -0 "$bj_self" 2> /dev/null; do
+    look_at_tree "$bj_self" "$bj_child" "$bj_job/tree"
+    if [ "$bj_idle" -gt 0 ]; then
+      now=$(wc -c < "$bj_job/log")
+      if [ "$now" != "$size" ]; then
+        size=$now quiet=$SECONDS
+      elif [ $((SECONDS - quiet)) -gt "$bj_idle" ]; then
+        signal_supervisor USR2
+      fi
+    fi
+    sleep "$pause" &
+    wait $!
+    case $pause in 0.2) pause=0.5 ;; 0.5) pause=1 ;; *) pause=2 ;; esac
+  done
+}
+
+# signal_supervisor SIGNAL: repeats it, because Bash can miss one that comes just before a wait. The supervisor ends the
+# sender when it has noticed.
+signal_supervisor() {
+  while kill -s "$1" "$bj_self" 2> /dev/null; do
+    sleep 1 &
+    wait $!
+  done
+  exit
+}
+
+# end_helpers yes|no: with yes it waits for their end. After a signal it must not: in Bash 3.2 a wait that follows one
+# that a signal interrupted can last until the command ends. Then a moment has to do.
+end_helpers() {
+  local pid pids=''
+  for pid in $(jobs -p); do [ "$pid" = "$bj_child" ] || pids="$pids $pid"; done
+  # shellcheck disable=SC2086
+  kill $pids 2> /dev/null
+  if [ "$1" = yes ]; then
+    # shellcheck disable=SC2086
+    wait $pids 2> /dev/null
+  else
+    # shellcheck disable=SC2086
+    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 $pids 2> /dev/null || break; sleep 0.1; done
   fi
-  wait "$child"; status=$?
-  case $ended in
-    '')
-      [ -z "$timer" ] || kill "$timer" 2> /dev/null
-      finish "$status finished"
-      ;;
-    *)
-      if [ "$ended" = stopped ]; then finish '143 stopped'; else finish '124 timed out'; fi
-      trap '' TERM
-      kill -s TERM 0
-      sleep 2
-      kill -s KILL 0
-      ;;
-  esac
+}
+
+# The status comes first: look asks for it again when it cannot recognise the supervisor any more.
+finish() {
+  printf '%s\n' "$1" > "$bj_job/status.new" && mv "$bj_job/status.new" "$bj_job/status"
+  rm -f "${bj_job:?}/tree" "${bj_job:?}/tree.new" "${bj_job:?}/tree.watched" "${bj_job:?}/ticks"
+}
+
+# end_job STATUS STATE: ends every process of the job, and records why.
+end_job() {
+  # Bash would write in the log that the command was killed.
+  exec 2> /dev/null
+  end_helpers no
+  if stop_tree "$bj_self" "$bj_child" "$bj_job/tree"; then
+    finish "$1 $2"
+  else
+    finish "$1 $2"
+    kill -s TERM 0
+    sleep 2
+    kill -s KILL 0
+  fi
+}
+
+# Runs in the background as the leader of the job's process group, with the log as its output. It is a part of this
+# process and not a second start of the script, so the script may be replaced, or come from a pipe, while the job runs.
+supervise() {
+  local bj_child bj_self bj_began bj_ended=''
+  trap - EXIT
+  set +m
+  # Whoever sends one of these repeats it until it is noticed, so the traps only take a note.
+  trap 'bj_ended="143 stopped"' TERM
+  trap 'bj_ended="124 timed out"' USR1
+  trap 'bj_ended="124 timed out without output"' USR2
+  # Bash 3.2 has no variable for the process id of a subshell.
+  bj_self=$(exec sh -c 'echo $PPID')
+  if ! start_ticks "$bj_self" > "$bj_job/ticks"; then rm -f "${bj_job:?}/ticks"; fi
+  : > "$bj_job/tree"
+  run_command "$@" < /dev/null &
+  bj_child=$!
+  watch_job > /dev/null 2>&1 &
+  if [ "$bj_limit" -gt 0 ]; then
+    bj_began=$(start_ticks "$bj_self" || start_time "$bj_self")
+    (
+      trap 'kill $(jobs -p) 2> /dev/null; exit' TERM
+      sleep "$bj_limit" &
+      wait $!
+      [ "$(start_ticks "$bj_self" || start_time "$bj_self")" = "$bj_began" ] && signal_supervisor USR1
+    ) > /dev/null 2>&1 &
+  fi
+  if [ -z "$bj_ended" ]; then
+    wait "$bj_child"
+    bj_status=$?
+  fi
+  trap '' TERM USR1 USR2
+  if [ -n "$bj_ended" ]; then
+    end_job "${bj_ended%% *}" "${bj_ended#* }"
+  else
+    end_helpers yes
+    finish "$bj_status finished"
+  fi
+}
+
+read_environment() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [ -n "$line" ] || continue
+    # The line is not repeated in the message, because it may hold a secret.
+    case ${line%%=*} in
+      "$line" | '' | [0-9]* | *[!A-Za-z0-9_]*) fail 2 'with -e, every line on standard input is KEY=value' ;;
+    esac
+    bj_environment+=("$line")
+  done
+}
+
+# Only one start at a time may look at a name and replace its record. This is held for a moment, so an old one was left
+# by a start that was killed.
+begin_start() {
+  local tries=0
+  bj_starting=$bj_root/.$bj_name.starting
+  until mkdir "$bj_starting" 2> /dev/null; do
+    if [ -n "$(find "$bj_starting" -prune -mmin +1 2> /dev/null)" ]; then rmdir "$bj_starting" 2> /dev/null; fi
+    tries=$((tries + 1))
+    if [ "$tries" -gt 50 ]; then
+      bj_starting=''
+      fail 1 "$bj_name is already being started"
+    fi
+    sleep 0.1
+  done
+}
+
+# shellcheck disable=SC2317,SC2329
+end_start() {
+  [ -z "$bj_incoming" ] || rm -f "${bj_incoming:?}"
+  [ -z "$bj_starting" ] || rmdir "$bj_starting"
+  bj_incoming='' bj_starting=''
 }
 
 start() {
-  local limit=0
+  local bj_limit=0 bj_idle=0 bj_from_stdin=script bj_environment=() bj_mask bj_pid
   while [ $# -gt 0 ]; do
     case $1 in
-      -t) whole -t "${2:-}"; limit=$((10#$2)); shift 2 ;;
+      -t) whole -t "${2:-}"; bj_limit=$((10#$2)); shift 2 ;;
+      -i) whole -i "${2:-}"; bj_idle=$((10#$2)); shift 2 ;;
+      -e) bj_from_stdin=environment; shift ;;
       -*) fail 2 "unknown option $1" ;;
       *) break ;;
     esac
@@ -124,53 +355,66 @@ start() {
     [ $# -gt 0 ] || fail 2 'there is no command after --'
   elif [ $# -gt 0 ]; then
     fail 2 "put -- before the command"
+  elif [ "$bj_from_stdin" = environment ]; then
+    fail 2 '-e takes standard input, so give a command after --'
   elif [ -t 0 ]; then
     fail 2 'give a command after --, or a script on standard input'
   fi
-  local mask pid
-  mask=$(umask)
+  if [ "$bj_from_stdin" = environment ]; then read_environment; fi
+  bj_mask=$(umask)
   umask 077
-  mkdir -p "$root" || exit 1
+  mkdir -p "$bj_root" || exit 1
+  trap end_start EXIT
   if [ $# -eq 0 ]; then
-    incoming=$(mktemp "$root/.incoming.XXXXXX") || exit 1
-    trap 'rm -f "$incoming"' EXIT
-    cat > "$incoming" || exit 1
-    [ -s "$incoming" ] || fail 2 'the script on standard input is empty'
+    bj_incoming=$(mktemp "$bj_root/.incoming.XXXXXX") || exit 1
+    cat > "$bj_incoming" || exit 1
+    [ -s "$bj_incoming" ] || fail 2 'the script on standard input is empty'
   fi
-  if [ -d "$job" ]; then
+  begin_start
+  if [ -d "$bj_job" ]; then
     look
-    [ "$state" != running ] || fail 1 "$name is already running"
+    [ "$bj_state" != running ] || fail 1 "$bj_name is already running"
     clear_record
   fi
-  # mkdir fails when another start got here first.
-  mkdir "$job" 2> /dev/null || fail 1 "$name is already being started"
+  mkdir "$bj_job" 2> /dev/null || fail 1 "$bj_name is already being started"
   if [ $# -eq 0 ]; then
-    mv "$incoming" "$job/script"
-    set -- "$BASH" "$job/script"
+    mv "$bj_incoming" "$bj_job/script"
+    set -- "$BASH" "$bj_job/script"
   fi
-  printf '%q ' "$@" > "$job/command"
-  : > "$job/log"
-  umask "$mask"
-  # Job control gives the supervisor a process group of its own; nohup keeps it when the session ends.
-  set -m
-  # Bash 3.2 on macOS sometimes reports a harmless setpgid error while it forks.
-  { nohup "$BASH" "$self" supervise-internal "$job" "$limit" "$@" >> "$job/log" 2>&1 < /dev/null & } 2> /dev/null
-  pid=$!
-  set +m
-  start_time "$pid" > "$job/start"
-  if [ ! -s "$job/start" ] && [ ! -e "$job/status" ] && kill -0 "$pid" 2> /dev/null; then
-    kill -s KILL -- "-$pid"
+  printf '%q ' "$@" > "$bj_job/command"
+  : > "$bj_job/log"
+  umask "$bj_mask"
+  # Job control gives the supervisor a process group of its own; ignoring HUP keeps it when the session ends.
+  trap '' HUP
+  # Bash 3.2 on macOS sometimes reports a harmless setpgid error while it forks, so there is no stderr. It is replaced
+  # with exec in a subshell, because Bash keeps a copy of what { ...; } 2> /dev/null replaces. The supervisor would hold
+  # that copy open, and whoever reads the output of start would wait for the job to end.
+  bj_pid=$(
+    exec 2> /dev/null
+    set -m
+    (supervise "$@") >> "$bj_job/log" 2>&1 < /dev/null &
+    echo $!
+  )
+  trap - HUP
+  start_time "$bj_pid" > "$bj_job/start"
+  if [ ! -s "$bj_job/start" ] && [ ! -e "$bj_job/status" ] && kill -0 "$bj_pid" 2> /dev/null; then
+    kill -s KILL -- "-$bj_pid"
     clear_record
     fail 1 'ps does not work here, so the job could not be recorded and was ended'
   fi
-  echo "$pid" > "$job/pid"
-  disown "$pid"
-  printf '%s: started\n' "$name"
+  # The process id is written once the supervisor can take a signal from stop.
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -e "$bj_job/tree" ] || [ -e "$bj_job/status" ]; then break; fi
+    sleep 0.1
+  done
+  echo "$bj_pid" > "$bj_job/pid"
+  printf '%s: started\n' "$bj_name"
 }
 
 clear_record() {
-  rm -f "$job/script" "$job/command" "$job/log" "$job/start" "$job/pid" "$job/status" "$job/status.new"
-  rmdir "$job"
+  local file
+  for file in script command log start ticks pid status status.new tree tree.new tree.watched; do rm -f "${bj_job:?}/${file:?}"; done
+  rmdir "$bj_job"
 }
 
 wait_for() {
@@ -183,51 +427,204 @@ wait_for() {
       *) break ;;
     esac
   done
+  if [ -n "$bj_host" ]; then wait_over_ssh "$limit" "$lines" "$@"; fi
   existing "$@"
   deadline=$((SECONDS + limit))
   look
-  while [ "$state" = running ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; look; done
-  tail -n "$lines" "$job/log" 2> /dev/null
+  while [ "$bj_state" = running ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; look; done
+  [ -z "${bj_asked_over_ssh:-}" ] || printf '%s %s\n' "$bj_connected" "$bj_status"
+  tail -n "$lines" "$bj_job/log" 2> /dev/null
   describe >&2
-  exit "$status"
+  exit "$bj_status"
+}
+
+log() {
+  local lines=20 follow='' tail
+  while :; do
+    case ${1:-} in
+      -n) lines=${2:-}; whole -n "$lines"; shift 2 ;;
+      -f) follow=yes; shift ;;
+      *) break ;;
+    esac
+  done
+  existing "$@"
+  if [ -z "$follow" ]; then tail -n "$lines" "$bj_job/log"; return; fi
+  tail -n "$lines" -f "$bj_job/log" &
+  tail=$!
+  disown "$tail"
+  # shellcheck disable=SC2064
+  trap "kill $tail 2> /dev/null" EXIT
+  look
+  while [ "$bj_state" = running ] && kill -0 "$tail" 2> /dev/null; do sleep 1; look; done
+  # tail may look at the file only once a second.
+  sleep 1.2
 }
 
 stop() {
+  local pid since=$SECONDS asked=$SECONDS
   existing "$@"
   look
-  if [ "$state" = running ]; then
-    local pid; pid=$(cat "$job/pid")
+  if [ "$bj_state" = running ]; then
+    pid=$(cat "$bj_job/pid")
     kill -s TERM "$pid" 2> /dev/null
-    for _ in 1 2 3 4 5; do kill -0 -- "-$pid" 2> /dev/null || break; sleep 1; done
-    look
+    while [ $((SECONDS - since)) -lt 20 ]; do
+      look
+      if [ "$bj_state" != running ]; then
+        kill -0 -- "-$pid" 2> /dev/null || break
+        [ $((SECONDS - since)) -lt 5 ] || break
+      elif [ $((SECONDS - asked)) -ge 2 ]; then
+        # Bash can miss a signal that comes just before a wait. One that was noticed is not taken twice.
+        asked=$SECONDS
+        kill -s TERM "$pid" 2> /dev/null
+      fi
+      sleep 0.1
+    done
+  elif [ "$bj_state" = died ] && [ -e "$bj_job/tree" ]; then
+    # The supervisor was killed, and what it started may still run.
+    stop_tree '' '' "$bj_job/tree"
   fi
   describe
 }
 
-self=$0
-case $self in */*) self=$(cd "$(dirname "$self")" && pwd)/$(basename "$self") ;; *) self=$(command -v "$self") ;; esac
+list() {
+  for bj_job in "$bj_root"/*/; do
+    [ -d "$bj_job" ] || continue
+    bj_job=${bj_job%/} bj_name=${bj_job##*/}
+    look
+    describe
+  done
+}
 
-action=${1:-}
-[ $# -eq 0 ] || shift
-case $action in
-  start) start "$@" ;;
-  wait) wait_for "$@" ;;
-  status) existing "$@"; look; describe; exit "$status" ;;
-  log)
-    lines=20
-    if [ "${1:-}" = -n ]; then lines=${2:-}; whole -n "$lines"; shift 2; fi
-    existing "$@"; tail -n "$lines" "$job/log"
-    ;;
-  stop) stop "$@" ;;
-  list) for job in "$root"/*/; do [ -d "$job" ] || continue; job=${job%/} name=${job##*/}; look; describe; done ;;
-  remove)
-    existing "$@"; look
-    [ "$state" != running ] || fail 1 "$name is still running; stop it first"
+prune() {
+  local days=7 ended
+  if [ "${1:-}" = -d ]; then whole -d "${2:-}"; days=$((10#$2)); shift 2; fi
+  [ $# -eq 0 ] || fail 2 "'$1' is not expected after prune"
+  for bj_job in "$bj_root"/*/; do
+    [ -d "$bj_job" ] || continue
+    bj_job=${bj_job%/} bj_name=${bj_job##*/}
+    look
+    ended=$bj_job/status
+    case $bj_state in
+      running) continue ;;
+      died)
+        # While something of it still runs, the record is what stop needs.
+        [ -z "$(tree_of '' '' "$bj_job/tree" 2> /dev/null)" ] || continue
+        ended=$bj_job/log
+        ;;
+    esac
+    if [ "$days" -gt 0 ] && [ -z "$(find "$ended" -mmin "+$((days * 1440))" 2> /dev/null)" ]; then continue; fi
     clear_record
-    ;;
-  supervise-internal) supervise "$@" ;;
-  -h | --help) usage ;;
-  --version) echo 'background-job 1.0.0' ;;
-  '') usage >&2; exit 2 ;;
-  *) fail 2 "unknown action $action" ;;
-esac
+    printf '%s: removed\n' "$bj_name"
+  done
+}
+
+# The replacement is in a variable because Bash 3.2 keeps the backslashes of a literal one.
+quote() { local single="'" escaped="'\\''"; printf "'%s'" "${1//$single/$escaped}"; }
+
+# over_ssh yes|no ARGUMENT...: does the same on the host, whose Bash gets this very file on its standard input. Bash
+# reads a script from a pipe a line at a time, so what follows it there is left for the action: with yes, that is this
+# side's standard input.
+over_ssh() {
+  local more=$1 file=$0 command='bash -s --' argument
+  shift
+  case $file in */*) ;; *) file=$(command -v "$file") ;; esac
+  for argument in "$@"; do command="$command $(quote "$argument")"; done
+  # Git Bash on Windows rewrites arguments that look like paths unless this is set.
+  export MSYS2_ARG_CONV_EXCL='*'
+  # shellcheck disable=SC2029
+  { cat "$file"; [ "$more" = no ] || cat; } |
+    ${BACKGROUND_JOB_SSH:-ssh} -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 "$bj_host" "$command"
+  return "${PIPESTATUS[1]}"
+}
+
+# Sends standard input along only when the start on the host is going to read it.
+start_over_ssh() {
+  local more='' at=1
+  while [ "$at" -le $# ]; do
+    case ${!at} in
+      -t | -i) at=$((at + 2)) ;;
+      -e) more=yes; at=$((at + 1)) ;;
+      *) break ;;
+    esac
+  done
+  # Then come the name and either -- or nothing.
+  if [ -z "$more" ]; then
+    if [ $# -gt "$at" ]; then more=no; else more=yes; fi
+    if [ "$more" = yes ] && [ -t 0 ]; then fail 2 'give a command after --, or a script on standard input'; fi
+  fi
+  over_ssh "$more" start "$@"
+}
+
+# receive prints the words that say how far a wait got, and passes the log on to descriptor 3.
+receive() {
+  local line
+  while IFS= read -r line; do
+    case $line in
+      "$bj_connected") printf 'connected ' ;;
+      "$bj_connected "*) printf '%s ' "${line#"$bj_connected "}"; cat >&3; return ;;
+      *) printf '%s\n' "$line" >&3 ;;
+    esac
+  done
+}
+
+# The job goes on while the connection is down, so waiting for it does too. A host that never answered is an error at once.
+wait_over_ssh() {
+  local limit=$1 lines=$2 deadline=$((SECONDS + $1)) left answer reached='' heard=0 said=''
+  shift 2
+  while :; do
+    left=$((deadline - SECONDS))
+    [ "$left" -ge 0 ] || left=0
+    { answer=$(over_ssh no wait-internal -t "$left" -n "$lines" "$@" | receive; printf '%s' "${PIPESTATUS[0]}"); } 3>&1
+    case $answer in connected*) reached=yes heard=$SECONDS answer=${answer#connected } ;; esac
+    # What is left is "STATUS SSH" when the wait came to its end, and ssh's status alone when it did not.
+    case $answer in *' '*) exit "${answer%% *}" ;; esac
+    if [ "$answer" != 255 ] || [ -z "$reached" ]; then exit "$answer"; fi
+    if [ "$heard" -lt $((SECONDS - 1800)) ] || { [ "$left" -eq 0 ] && [ -n "$said" ]; }; then
+      fail 255 "$bj_host does not answer; the job goes on there"
+    fi
+    [ -n "$said" ] || printf 'background-job: lost the connection to %s; the job goes on there. Trying again\n' "$bj_host" >&2
+    said=yes
+    sleep 5
+  done
+}
+
+on_host() {
+  bj_host=$1
+  shift
+  case ${1:-} in
+    start) shift; start_over_ssh "$@" ;;
+    wait) shift; wait_for "$@" ;;
+    status | log | stop | list | remove | prune) over_ssh no "$@" ;;
+    *) fail 2 "unknown action ${1:-}" ;;
+  esac
+}
+
+main() {
+  local bj_action=${1:-}
+  [ $# -eq 0 ] || shift
+  case $bj_action in
+    start) start "$@" ;;
+    wait) wait_for "$@" ;;
+    wait-internal) echo "$bj_connected"; bj_asked_over_ssh=yes; wait_for "$@" ;;
+    status) existing "$@"; look; describe; exit "$bj_status" ;;
+    log) log "$@" ;;
+    stop) stop "$@" ;;
+    list) list ;;
+    remove)
+      existing "$@"; look
+      [ "$bj_state" != running ] || fail 1 "$bj_name is still running; stop it first"
+      clear_record
+      ;;
+    prune) prune "$@" ;;
+    --on)
+      case ${1:-} in '' | -*) fail 2 '--on needs a host' ;; esac
+      on_host "$@"
+      ;;
+    -h | --help) usage ;;
+    --version) echo 'background-job 1.1.0' ;;
+    '') usage >&2; exit 2 ;;
+    *) fail 2 "unknown action $bj_action" ;;
+  esac
+}
+
+main "$@"; exit $?

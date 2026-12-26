@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# run-limited 1.0.0: runs a command and stops it, with everything it started, when it passes a limit.
+#
+#   run-limited [options] [--] COMMAND [ARGUMENT...]
+#
+#   --time TIME        stop it after 90s, 20m, 2h or 1d
+#   --memory SIZE      stop it when it and everything it started use more than 512M or 4G together
+#   --min-free N       stop it when less than N percent of the computer's memory is free, whoever uses it
+#   --grace TIME       how long it gets to end by itself after TERM, before KILL (default 5s)
+#   --report FILE      write exit, seconds, peak_mb and stopped (time, memory, min-free, signal or none) to FILE
+#   --help, --version
+#
+# At least one of --time, --memory and --min-free is needed. A command that ends within its limits is not touched, and
+# neither is anything it left running. Ctrl-C and `kill` on run-limited stop the command the same way as a limit.
+# The command reads what is piped in, but not from a terminal.
+#
+# Exit codes: the command's own; 124 it passed --time, 137 it passed --memory or --min-free, 125 run-limited itself
+# failed or was used wrongly, 126 the command cannot be run, 127 there is no such command. GNU timeout uses the same.
+# Needs ps and awk. Runs on bash 3.2, which macOS ships, and later, on macOS and Linux.
+set -uo pipefail
+
+rl_version=1.0.0
+
+die() {
+  printf 'run-limited: %s\n' "$1" >&2
+  exit 125
+}
+
+usage() {
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+# seconds_of TIME: 90s, 20m, 2h or 7d in seconds; fails for anything else.
+seconds_of() {
+  [[ "$1" =~ ^([0-9]{1,9})([smhd])$ ]] || return 1
+  case "${BASH_REMATCH[2]}" in
+    s) echo $((10#${BASH_REMATCH[1]})) ;;
+    m) echo $((10#${BASH_REMATCH[1]} * 60)) ;;
+    h) echo $((10#${BASH_REMATCH[1]} * 3600)) ;;
+    d) echo $((10#${BASH_REMATCH[1]} * 86400)) ;;
+  esac
+}
+
+# tree_of ROOT FILE: a line "PID<tab>KB<tab>START" for each live process of a command. ROOT is the process it was
+# started as, which leads a process group. Its processes are that group, whatever descends from them, and whatever is in
+# FILE from an earlier look and is still the same process, by its start time. FILE is how a process that moved to
+# a session of its own is still found after its parent has gone. ROOT may be empty, to go by FILE alone.
+tree_of() {
+  LC_ALL=C TZ=UTC0 ps -A -o pid=,ppid=,pgid=,rss=,stat=,lstart= | awk -v root="$1" -v file="$2" '
+    # Linux works a start time out from its clock, so it can move by a second when the clock is corrected.
+    function same_time(a, b,    x, y, apart) {
+      if (a == b) return 1
+      split(a, x, /[ :]/); split(b, y, /[ :]/)
+      apart = (x[4] - y[4]) * 3600 + (x[5] - y[5]) * 60 + x[6] - y[6]
+      return x[2] == y[2] && x[3] == y[3] && x[7] == y[7] && (apart == 1 || apart == -1)
+    }
+    BEGIN { while ((getline line < file) > 0) { split(line, field, "\t"); known[field[1]] = field[3] } }
+    $5 ~ /^Z/ { next }
+    {
+      pid = $1; size[pid] = $4; children[$2] = children[$2] " " pid
+      start[pid] = $6 " " $7 " " $8 " " $9 " " $10
+      if ((root != "" && (pid == root || $3 == root)) || ((pid in known) && same_time(known[pid], start[pid]))) queue[++last] = pid
+    }
+    END {
+      for (i = 1; i <= last; i++) {
+        pid = queue[i]
+        if (pid in seen) continue
+        seen[pid] = 1
+        print pid "\t" size[pid] "\t" start[pid]
+        count = split(children[pid], child, " ")
+        for (j = 1; j <= count; j++) if (!(child[j] in seen)) queue[++last] = child[j]
+      }
+    }'
+}
+
+# look_at_tree ROOT FILE: brings FILE up to date.
+look_at_tree() {
+  tree_of "$1" "$2" >"$2.new" && mv -f -- "$2.new" "$2"
+}
+
+# stop_tree ROOT FILE GRACE: ends every process of the command: TERM once each, and KILL for what is left after GRACE
+# seconds. CONT lets a process that was paused see the TERM.
+stop_tree() {
+  local asked=" " pid rest since=$SECONDS
+  while look_at_tree "$1" "$2" && [[ -s "$2" ]]; do
+    if ((SECONDS - since > $3)); then
+      while IFS=$'\t' read -r pid rest; do kill -KILL "$pid" 2>/dev/null; done <"$2"
+    else
+      while IFS=$'\t' read -r pid rest; do
+        [[ "$asked" != *" $pid "* ]] || continue
+        asked="$asked$pid "
+        kill -TERM "$pid" 2>/dev/null
+        kill -CONT "$pid" 2>/dev/null
+      done <"$2"
+    fi
+    sleep 0.2
+  done
+}
+
+# The percentage of memory that is free for use, as macOS counts it, or available over total on Linux.
+free_percent() {
+  if [[ -r /proc/meminfo ]]; then
+    awk '/^MemTotal:/ { total = $2 } /^MemAvailable:/ { free = $2 } END { print int(free * 100 / total) }' /proc/meminfo
+  else
+    sysctl -n kern.memorystatus_level
+  fi
+}
+
+stop() {
+  rl_stopped="$1"
+  printf 'run-limited: %s; stopped: %s\n' "$2" "$rl_command" >&2
+  stop_tree "$rl_pid" "$rl_tree" "$rl_grace"
+}
+
+# Takes the place of this shell. bash 3.2 calls a missing ./program one that cannot be run, so that is checked here.
+run_command() {
+  if [[ "$1" == */* && ! -e "$1" ]]; then
+    printf 'run-limited: no such command: %s\n' "$1" >&2
+    exit 127
+  fi
+  exec "$@"
+}
+
+write_report() {
+  [[ -z "$rl_report" ]] || printf 'exit=%s\nseconds=%s\npeak_mb=%s\nstopped=%s\n' \
+    "$1" "$((SECONDS - rl_started))" "$((rl_peak_kb / 1024))" "$rl_stopped" >"$rl_report"
+}
+
+# shellcheck disable=SC2317,SC2329  # the traps in main call it
+on_signal() {
+  trap '' HUP INT TERM
+  stop signal "told to stop"
+  write_report "$1"
+  exit "$1"
+}
+
+main() {
+  local time="" memory_kb="" min_free="" pause=0.05 next_look=0 code=0 used free
+  rl_grace=5 rl_report="" rl_stopped=none rl_peak_kb=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help) usage; exit 0 ;;
+      --version) echo "$rl_version"; exit 0 ;;
+      --) shift; break ;;
+      --time | --memory | --min-free | --grace | --report) [[ -n "${2:-}" ]] || die "$1 needs a value" ;;
+      -*) die "unknown option $1 (see --help)" ;;
+      *) break ;;
+    esac
+    case "$1" in
+      --time)
+        time="$(seconds_of "$2")" || die "--time takes a time such as 90s, 20m or 2h, not $2"
+        ((time > 0)) || die "--time must be more than 0"
+        ;;
+      --grace) rl_grace="$(seconds_of "$2")" || die "--grace takes a time such as 5s, not $2" ;;
+      --memory)
+        [[ "$2" =~ ^([1-9][0-9]{0,8})([MG])$ ]] || die "--memory takes a size such as 512M or 4G, not $2"
+        memory_kb=$((BASH_REMATCH[1] * 1024))
+        [[ "${BASH_REMATCH[2]}" == M ]] || memory_kb=$((memory_kb * 1024))
+        ;;
+      --min-free)
+        [[ "$2" =~ ^[1-9][0-9]?$ ]] || die "--min-free takes a percentage from 1 to 99, not $2"
+        min_free="$2"
+        ;;
+      --report) rl_report="$2" ;;
+    esac
+    shift 2
+  done
+  [[ $# -gt 0 ]] || die "no command given (see --help)"
+  [[ -n "$time$memory_kb$min_free" ]] || die "give at least one of --time, --memory and --min-free"
+  LC_ALL=C ps -A -o pid=,ppid=,pgid=,rss=,stat=,lstart= >/dev/null 2>&1 || die "needs a ps that takes -A and lstart (procps on Linux)"
+  [[ -z "$min_free" ]] || free_percent >/dev/null || die "cannot tell how much memory is free here"
+  rl_tree="${TMPDIR:-/tmp}"
+  rl_tree="$(mktemp "${rl_tree%/}/run-limited.XXXXXX")" || die "cannot make a temporary file"
+  trap 'rm -f -- "${rl_tree:?}" "$rl_tree.new"' EXIT
+  [[ -z "$rl_report" ]] || : >"$rl_report" || die "cannot write $rl_report"
+
+  rl_command="$*" rl_started=$SECONDS
+  # Job control gives the command a process group of its own. Its input and output stay the caller's, except that it
+  # gets no terminal to read: a group in the background that tries to is paused, and would hang until the limit.
+  [[ ! -t 0 ]] || exec </dev/null
+  set -m
+  (run_command "$@") &
+  rl_pid=$!
+  set +m
+  trap 'on_signal 129' HUP
+  trap 'on_signal 130' INT
+  trap 'on_signal 143' TERM
+
+  while kill -0 "$rl_pid" 2>/dev/null; do
+    if [[ -n "$memory_kb$min_free" ]] || ((SECONDS >= next_look)); then
+      look_at_tree "$rl_pid" "$rl_tree"
+      next_look=$((SECONDS + 5))
+      used="$(awk -F '\t' '{ sum += $2 } END { print sum + 0 }' "$rl_tree")"
+      ((used <= rl_peak_kb)) || rl_peak_kb=$used
+      if [[ -n "$memory_kb" ]] && ((used > memory_kb)); then
+        stop memory "over its limit of $((memory_kb / 1024)) MB, at $((used / 1024)) MB"
+        break
+      fi
+      if [[ -n "$min_free" ]] && free="$(free_percent)" && ((free < min_free)); then
+        stop min-free "only $free percent of memory is free, under $min_free"
+        break
+      fi
+    fi
+    if [[ -n "$time" ]] && ((SECONDS - rl_started > time)); then
+      stop time "over its limit of ${time}s"
+      break
+    fi
+    sleep "$pause"
+    # A short command is not kept waiting, and a long one is not looked at more than twice a second.
+    case "$pause" in 0.05) pause=0.1 ;; 0.1) pause=0.2 ;; 0.2) pause=0.5 ;; esac
+  done
+  trap '' HUP INT TERM
+  wait "$rl_pid" 2>/dev/null || code=$?
+  case "$rl_stopped" in
+    time) code=124 ;;
+    memory | min-free) code=137 ;;
+  esac
+  write_report "$code"
+  exit "$code"
+}
+
+main "$@"
