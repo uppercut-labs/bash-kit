@@ -8,7 +8,7 @@ Commit author and committer emails must be listed in RELEASE_GATE_ALLOWED_EMAILS
 
 Usage:
   python tools/release_gate.py                       # working tree + git history + commit metadata
-  python tools/release_gate.py --artifact dist/Module.0.1.0.nupkg
+  python tools/release_gate.py --artifact packages/remote-run/remote-run
 Exit code 0 means clean; 1 means a hit; 2 means the gate could not run.
 """
 from __future__ import annotations
@@ -110,8 +110,8 @@ def scan_artifact(path: Path, pats, hits):
             for m in t.getmembers():
                 if m.isfile():
                     scan_member(m.name, t.extractfile(m).read())
-    else:
-        raise SystemExit(f"release gate: unsupported artifact {path}")
+    else:  # a single script, released as it is
+        scan_member(path.name, path.read_bytes())
 
 
 def run_gitleaks(binary: str, hits):
