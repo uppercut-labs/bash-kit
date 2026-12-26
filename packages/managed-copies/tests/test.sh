@@ -9,7 +9,9 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")/.." && pwd)
 tool=$here/managed-copies
+# TMPDIR ends with a slash on macOS, and the paths below are compared as text.
 lab=$(mktemp -d "${TMPDIR:-/tmp}/managed-copies-tests.XXXXXX")
+lab=$(cd "$lab" && pwd)
 trap 'rm -rf "${lab:?}"' EXIT
 # The tool starts with the first bash on PATH, so that has to be the one that runs these tests.
 mkdir "$lab/bin"
