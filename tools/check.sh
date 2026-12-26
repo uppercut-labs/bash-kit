@@ -3,7 +3,13 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 status=0
-shellcheck packages/remote-run/remote-run packages/background-job/background-job tools/check.sh || status=1
+scripts=(tools/check.sh tools/harness.sh)
+for package in packages/*/; do
+  name=$(basename "$package")
+  # A script that is sourced keeps its .sh.
+  for script in "$package$name" "$package$name.sh"; do [ ! -e "$script" ] || scripts+=("$script"); done
+done
+shellcheck "${scripts[@]}" || status=1
 jobs=()
 [ $# -gt 0 ] || set -- packages/*/tests/test.sh
 for shell in ${BASHES:-bash}; do
