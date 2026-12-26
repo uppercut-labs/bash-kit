@@ -1,0 +1,298 @@
+#!/usr/bin/env bash
+# env-file 1.0.0: read named keys from a .env file without ever printing a value.
+#
+#   env-file run FILE NAME... -- COMMAND [ARG...]
+#       Run COMMAND with the named keys in its environment. The values come from FILE alone, never pass through an
+#       argument list and never reach a file. WANTED=STORED gives COMMAND the variable WANTED with what FILE calls STORED.
+#   env-file check FILE NAME...
+#       Say for each key whether it is set, missing, empty or malformed.
+#   env-file names FILE
+#       List the names of the keys.
+#
+# Exit codes: 0 done; 1 a key or the file cannot be used; 2 wrong arguments. `run` ends with COMMAND's own exit
+# code, or 126 or 127 when COMMAND cannot be started.
+#
+# Source it to use the functions instead. They return 1 with a message on standard error:
+#   env_file_load FILE NAME...                   set shell variables. One that is set and not blank already is kept
+#   env_file_find NAME [OVERRIDE [PLACE...]]     put the file's path in ENV_FILE_PATH
+#
+# Needs bash 3.2 or later, od, sed and tr.
+
+# Names of the parsed file's keys, one for each line that sets a key, with the value and the state of each.
+_ENV_FILE_KEYS=()
+_ENV_FILE_VALUES=()
+_ENV_FILE_STATES=()
+
+_ENV_FILE_LETTERS=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_
+_ENV_FILE_NAME="[$_ENV_FILE_LETTERS][${_ENV_FILE_LETTERS}0123456789]*"
+_ENV_FILE_BLANK=$'[ \t]'
+
+_env_file_say() {
+  printf 'env-file: %s\n' "$1" >&2
+}
+
+_env_file_is_blank() {
+  [[ -z ${1//[$' \t\r\n']/} ]]
+}
+
+# _env_file_trim TEXT: the text without spaces and tabs at either end, in _ef_trimmed.
+_env_file_trim() {
+  _ef_trimmed=${1#"${1%%[!$' \t']*}"}
+  _ef_trimmed=${_ef_trimmed%"${_ef_trimmed##*[!$' \t']}"}
+}
+
+# _env_file_is_utf8 TEXT: looks at the bytes as hex, because regular expressions treat bytes above 127 differently on
+# each system. sed takes every well-formed character away, so anything left is not UTF-8.
+_env_file_is_utf8() {
+  local more=' [89ab][0-9a-f]' character
+  character=" [0-7][0-9a-f]| c[2-9a-f]$more| d[0-9a-f]$more| e0 [ab][0-9a-f]$more| e[1-9abcef]$more$more"
+  character+="| ed [89][0-9a-f]$more| f0 [9ab][0-9a-f]$more$more| f[1-3]$more$more$more| f4 8[0-9a-f]$more$more"
+  # tr makes one space of what stands between two bytes: od pads with more of them on macOS.
+  character=$(printf ' %s' "$(printf '%s' "$1" | od -An -v -tx1)" | tr -cs '0-9a-f' ' ' | sed -E "s/$character//g")
+  [[ -z ${character// /} ]]
+}
+
+# _env_file_parse FILE: fill the three arrays. The text goes through pipes only, never through a temporary file.
+_env_file_parse() {
+  local _ef_text _ef_line _ef_rest _ef_quote _ef_value _ef_state _ef_trimmed _ef_index _ef_next _ef_last
+  local _ef_setting="^$_ENV_FILE_BLANK*(export$_ENV_FILE_BLANK+)?($_ENV_FILE_NAME)$_ENV_FILE_BLANK*="
+  local _ef_lines=()
+  _ENV_FILE_KEYS=() _ENV_FILE_VALUES=() _ENV_FILE_STATES=()
+  if [[ ! -e $1 ]]; then
+    _env_file_say "$1 does not exist"
+    return 1
+  fi
+  # Bash drops NUL bytes, so they arrive as end-of-transmission characters, which no .env file has.
+  if [[ -d $1 ]] || ! _ef_text=$({ LC_ALL=C tr '\000' '\004' <"$1"; } 2>/dev/null); then
+    _env_file_say "$1 cannot be read"
+    return 1
+  fi
+  if [[ $_ef_text == *$'\004'* ]] || ! _env_file_is_utf8 "$_ef_text"; then
+    _env_file_say "$1 is not UTF-8 text"
+    return 1
+  fi
+  while IFS= read -r _ef_line; do
+    _ef_lines[${#_ef_lines[@]}]=$_ef_line
+  done < <(printf '%s\n' "${_ef_text#$'\357\273\277'}" | LC_ALL=C sed $'s/\r$//' | LC_ALL=C tr '\r' '\n')
+
+  _ef_index=0
+  _ef_last=${#_ef_lines[@]}
+  while ((_ef_index < _ef_last)); do
+    _ef_line=${_ef_lines[_ef_index]}
+    _ef_index=$((_ef_index + 1))
+    [[ $_ef_line =~ $_ef_setting ]] || continue
+    _ENV_FILE_KEYS[${#_ENV_FILE_KEYS[@]}]=${BASH_REMATCH[2]}
+    _ef_rest=${_ef_line#*=}
+    _env_file_trim "$_ef_rest"
+    _ef_quote=${_ef_trimmed:0:1}
+    if [[ $_ef_quote != '"' && $_ef_quote != "'" ]]; then
+      _env_file_trim "${_ef_rest%%[$' \t']#*}"
+      _ENV_FILE_VALUES[${#_ENV_FILE_VALUES[@]}]=$_ef_trimmed
+      _ENV_FILE_STATES[${#_ENV_FILE_STATES[@]}]='set'
+      continue
+    fi
+    _ef_rest=${_ef_trimmed:1} _ef_value='' _ef_state=set _ef_next=$_ef_index
+    while [[ $_ef_rest != *"$_ef_quote"* ]]; do
+      if ((_ef_next >= _ef_last)); then
+        _ef_state=malformed
+        break
+      fi
+      _ef_value+=$_ef_rest$'\n'
+      _ef_rest=${_ef_lines[_ef_next]}
+      _ef_next=$((_ef_next + 1))
+    done
+    _env_file_trim "${_ef_rest#*"$_ef_quote"}"
+    if [[ $_ef_state == malformed || ($_ef_trimmed != '' && $_ef_trimmed != '#'*) ]]; then
+      _ENV_FILE_VALUES[${#_ENV_FILE_VALUES[@]}]=''
+      _ENV_FILE_STATES[${#_ENV_FILE_STATES[@]}]=malformed
+    else
+      _ENV_FILE_VALUES[${#_ENV_FILE_VALUES[@]}]=$_ef_value${_ef_rest%%"$_ef_quote"*}
+      _ENV_FILE_STATES[${#_ENV_FILE_STATES[@]}]='set'
+      _ef_index=$_ef_next
+    fi
+  done
+}
+
+# _env_file_look_up KEY: the last line that sets KEY counts. Leaves _ef_state, _ef_value and _ef_count.
+_env_file_look_up() {
+  local index
+  _ef_state=missing _ef_value='' _ef_count=0
+  for ((index = 0; index < ${#_ENV_FILE_KEYS[@]}; index++)); do
+    [[ ${_ENV_FILE_KEYS[index]} == "$1" ]] || continue
+    _ef_state=${_ENV_FILE_STATES[index]} _ef_value=${_ENV_FILE_VALUES[index]} _ef_count=$((_ef_count + 1))
+  done
+  if [[ $_ef_state == set ]] && _env_file_is_blank "$_ef_value"; then
+    _ef_state=empty
+  fi
+}
+
+# A refused name is not repeated: it may be a value that was passed in the wrong place.
+_env_file_names_are_good() {
+  local name
+  if (($# == 0)); then
+    _env_file_say 'no key names were given'
+    return 1
+  fi
+  for name in "$@"; do
+    if [[ ! $name =~ ^$_ENV_FILE_NAME(=$_ENV_FILE_NAME)?$ ]]; then
+      _env_file_say 'a key name is letters, digits and underscores, and does not start with a digit'
+      return 1
+    fi
+  done
+}
+
+# _env_file_assign KIND FILE NAME...: KIND is `export` to export from the file alone, or `keep` to keep what is set.
+_env_file_assign() {
+  local _ef_kind=$1 _ef_file=$2 _ef_name _ef_state _ef_value _ef_count _ef_problems=''
+  local _ef_wanted=()
+  shift 2
+  _env_file_names_are_good "$@" || return 1
+  for _ef_name in "$@"; do
+    _ef_value=${_ef_name%%=*}
+    if [[ $_ef_kind == export ]] || _env_file_is_blank "${!_ef_value:-}"; then
+      _ef_wanted[${#_ef_wanted[@]}]=$_ef_name
+    fi
+  done
+  ((${#_ef_wanted[@]} > 0)) || return 0
+  _env_file_parse "$_ef_file" || return 1
+  for _ef_name in "${_ef_wanted[@]}"; do
+    _env_file_look_up "${_ef_name#*=}"
+    [[ $_ef_state == set ]] || _ef_problems+="${_ef_problems:+, }${_ef_name#*=} is $_ef_state"
+  done
+  if [[ -n $_ef_problems ]]; then
+    _env_file_say "$_ef_file: $_ef_problems"
+    return 1
+  fi
+  for _ef_name in "${_ef_wanted[@]}"; do
+    _env_file_look_up "${_ef_name#*=}"
+    printf -v "${_ef_name%%=*}" '%s' "$_ef_value" || return 1
+    [[ $_ef_kind != export ]] || export "${_ef_name%%=*}"
+  done
+}
+
+# _env_file_quietly COMMAND [ARG...]: without the trace, which would print the values.
+_env_file_quietly() {
+  local _ef_flags=$- _ef_status=0
+  { set +x; } 2>/dev/null
+  "$@" || _ef_status=$?
+  _ENV_FILE_KEYS=() _ENV_FILE_VALUES=() _ENV_FILE_STATES=()
+  if [[ $_ef_flags == *x* ]]; then
+    set -x
+  fi
+  return "$_ef_status"
+}
+
+env_file_load() {
+  if (($# == 0)); then
+    _env_file_say 'usage: env_file_load FILE NAME...'
+    return 1
+  fi
+  _env_file_quietly _env_file_assign keep "$@"
+}
+
+env_file_find() {
+  local name=${1:?usage: env_file_find NAME [OVERRIDE [PLACE...]]} override=${2:-} folder path
+  ENV_FILE_PATH=''
+  shift "$(($# < 2 ? $# : 2))"
+  if [[ -n $override ]] && ! _env_file_is_blank "${!override:-}"; then
+    ENV_FILE_PATH=${!override}
+    return 0
+  fi
+  folder=$(pwd -P)
+  while [[ $folder != / && $folder != '' ]]; do
+    if [[ -e $folder/$name ]]; then
+      ENV_FILE_PATH=$folder/$name
+      return 0
+    fi
+    folder=${folder%/*}
+  done
+  for path in "/$name" "$@"; do
+    if [[ -e $path ]]; then
+      # shellcheck disable=SC2034 # for the caller
+      ENV_FILE_PATH=$path
+      return 0
+    fi
+  done
+  _env_file_say "$name was not found${override:+; set $override to its path}"
+  return 1
+}
+
+_env_file_usage() {
+  _env_file_say 'usage: env-file run FILE NAME... -- COMMAND [ARG...] | check FILE NAME... | names FILE'
+  exit 2
+}
+
+_env_file_run() {
+  local file=${1:-}
+  local names=()
+  shift || _env_file_usage
+  while (($# > 0)) && [[ $1 != -- ]]; do
+    names[${#names[@]}]=$1
+    shift
+  done
+  (($# > 1 && ${#names[@]} > 0)) || _env_file_usage
+  shift
+  _env_file_assign export "$file" "${names[@]}" || exit 1
+  unset _ENV_FILE_KEYS _ENV_FILE_VALUES _ENV_FILE_STATES
+  set +e
+  exec "$@"
+}
+
+_env_file_check() {
+  local file=${1:-} name status=0 _ef_state _ef_value _ef_count
+  (($# > 1)) || _env_file_usage
+  shift
+  _env_file_names_are_good "$@" || exit 1
+  _env_file_parse "$file" || exit 1
+  for name in "$@"; do
+    name=${name#*=}
+    _env_file_look_up "$name"
+    [[ $_ef_state == set ]] || status=1
+    if ((_ef_count > 1)); then
+      _ef_state+=" ($_ef_count lines set it, the last one counts)"
+    fi
+    printf '%s: %s\n' "$name" "$_ef_state"
+  done
+  exit "$status"
+}
+
+_env_file_list() {
+  local file=${1:-} index name seen=' ' malformed=''
+  local _ef_state _ef_value _ef_count
+  (($# == 1)) || _env_file_usage
+  _env_file_parse "$file" || exit 1
+  local names=()
+  for ((index = 0; index < ${#_ENV_FILE_KEYS[@]}; index++)); do
+    name=${_ENV_FILE_KEYS[index]}
+    [[ $seen != *" $name "* ]] || continue
+    seen+="$name "
+    names[${#names[@]}]=$name
+    _env_file_look_up "$name"
+    [[ $_ef_state != malformed ]] || malformed+="${malformed:+, }$name is malformed"
+  done
+  # After a quote that never closes, the following lines could be part of a value.
+  if [[ -n $malformed ]]; then
+    _env_file_say "$file: $malformed"
+    exit 1
+  fi
+  if ((${#names[@]} == 0)); then
+    _env_file_say "$file has no keys"
+    exit 1
+  fi
+  printf '%s\n' "${names[@]}"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  { set +x; } 2>/dev/null
+  set -euo pipefail
+  command=${1:-}
+  shift || _env_file_usage
+  case $command in
+    run) _env_file_run "$@" ;;
+    check) _env_file_check "$@" ;;
+    names) _env_file_list "$@" ;;
+    -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" ;;
+    --version) printf 'env-file 1.0.0\n' ;;
+    *) _env_file_usage ;;
+  esac
+fi
