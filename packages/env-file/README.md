@@ -18,7 +18,7 @@ Take this file as `keys.env`:
 # services
 export MAIL_KEY = "mail-111"   # the live one
 MAP_KEY=map-222
-CLAUDE_API_KEY='claude-333'
+WRITER_KEY='writer-333'
 MAP_KEY=map-444
 PHOTO_KEY=
 ```
@@ -30,13 +30,13 @@ MAP_KEY: set (2 lines set it, the last one counts)
 PHOTO_KEY: empty
 OTHER_KEY: missing
 
-$ env-file run keys.env MAIL_KEY ANTHROPIC_API_KEY=CLAUDE_API_KEY -- sh -c 'echo "${#MAIL_KEY} ${#ANTHROPIC_API_KEY} [$MAP_KEY]"'
+$ env-file run keys.env MAIL_KEY MODEL_KEY=WRITER_KEY -- sh -c 'echo "${#MAIL_KEY} ${#MODEL_KEY} [$MAP_KEY]"'
 8 10 []
 
 $ env-file names keys.env
 MAIL_KEY
 MAP_KEY
-CLAUDE_API_KEY
+WRITER_KEY
 PHOTO_KEY
 ```
 
