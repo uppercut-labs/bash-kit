@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# remote-run: run a Bash script from standard input on one or more hosts over ssh.
+set -uo pipefail
+
+usage() {
+  cat <<'TEXT'
+Usage: remote-run [-t seconds] [-C directory] [-o ssh-option]... host... [-- argument...] < script
+
+Runs the Bash script on standard input on every host at the same time.
+
+  -t seconds     end the script on a host after this long (default 600, 0 for no limit)
+  -C directory   run in this directory on the host; "~/" is the remote home
+  -o option      an ssh option, as in ssh -o
+  -- argument    arguments for the script, as "$1" and so on
+  --version      print the version
+
+Exit status: the script's own. 124 when the time limit ended it, 255 when ssh failed.
+With several hosts, the first status that is not 0, in the order the hosts were given.
+TEXT
+}
+
+fail_usage() { printf 'remote-run: %s\n' "$1" >&2; exit 2; }
+
+# Runs on the host. It must not contain a single quote, because it is sent inside a pair of them.
+# The script goes to a file so that a command which reads standard input cannot swallow the rest of it.
+# The client keeps the connection's input open for as long as it lives, so its end means the client is gone.
+# shellcheck disable=SC2016
+remote='
+mask=$(umask)
+umask 077
+limit=$1 bytes=$2 directory=$3; shift 3
+work=$(mktemp -d "${TMPDIR:-/tmp}/remote-run.XXXXXX") || exit 125
+trap "rm -f \"\$work/script\" \"\$work/late\"; rmdir \"\$work\"" EXIT
+head -c "$bytes" > "$work/script"
+if [ "$(wc -c < "$work/script")" -ne "$bytes" ]; then
+  echo "remote-run: only part of the script arrived, so it was not run" >&2
+  exit 125
+fi
+case $directory in "~") directory=$HOME ;; "~/"*) directory=$HOME/${directory#"~/"} ;; esac
+if [ -n "$directory" ]; then cd "$directory" || exit 125; fi
+# From here on Bash itself has no stderr: with job control on, it reports jobs that end, and Bash 3.2 on macOS
+# sometimes reports a harmless setpgid error while it forks.
+exec 4<&0 5>&2 < /dev/null 2> /dev/null
+umask "$mask"
+set -m
+"$BASH" "$work/script" "$@" 2>&5 4<&- 5>&- &
+script=$!
+stop() {
+  kill -s TERM -- "-$script"
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 -- "-$script" || return 0
+    sleep 0.2
+  done
+  kill -s KILL -- "-$script"
+}
+trap "stop; exit 129" HUP
+trap "stop; exit 143" TERM
+(cat <&4; stop) > /dev/null 5>&- &
+client=$!
+timer=
+if [ "$limit" -gt 0 ]; then
+  (sleep "$limit"; : > "$work/late"; stop) > /dev/null 4<&- 5>&- &
+  timer=$!
+fi
+wait "$script"
+status=$?
+if [ -e "$work/late" ]; then
+  echo "remote-run: ended after $limit seconds" >&5
+  status=124
+elif [ -n "$timer" ]; then
+  kill -s KILL -- "-$timer"
+fi
+stop
+kill -s KILL -- "-$client"
+exit "$status"
+'
+
+# The replacement is in a variable because Bash 3.2 keeps the backslashes of a literal one.
+quote() { local single="'" escaped="'\\''"; printf "'%s'" "${1//$single/$escaped}"; }
+
+limit=600 directory='' hosts=() arguments=() options=(-o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o BatchMode=yes)
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h | --help) usage; exit 0 ;;
+    --version) echo 'remote-run 1.0.0'; exit 0 ;;
+    -t) [ $# -gt 1 ] || fail_usage '-t needs seconds'; limit=$2; shift 2 ;;
+    -C) [ $# -gt 1 ] || fail_usage '-C needs a directory'; directory=$2; shift 2 ;;
+    # ssh keeps the first value it is given for an option, so the caller's go in front.
+    -o) [ $# -gt 1 ] || fail_usage '-o needs an ssh option'; options=(-o "$2" "${options[@]}"); shift 2 ;;
+    --) shift; arguments=("$@"); break ;;
+    -*) fail_usage "unknown option $1" ;;
+    *) hosts+=("$1"); shift ;;
+  esac
+done
+case $limit in '' | *[!0-9]*) fail_usage "-t needs a whole number of seconds, not '$limit'" ;; esac
+limit=$((10#$limit))
+[ ${#hosts[@]} -gt 0 ] || { usage >&2; exit 2; }
+[ ! -t 0 ] || fail_usage 'the script is read from standard input'
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/remote-run.XXXXXX") || exit 125
+trap 'rm -f "$work"/script "$work"/*.*; rmdir "$work"' EXIT
+cat > "$work/script" || exit 125
+[ -s "$work/script" ] || fail_usage 'the script on standard input is empty'
+
+# Git Bash on Windows rewrites arguments that look like paths unless this is set.
+export MSYS2_ARG_CONV_EXCL='*'
+
+command="exec bash -c '$remote' remote-run $limit $(($(wc -c < "$work/script"))) $(quote "$directory")"
+for argument in ${arguments[@]+"${arguments[@]}"}; do command+=" $(quote "$argument")"; done
+
+# Runs in a process of its own. Descriptor 9 stays open until that process ends, however it ends.
+on_host() {
+  local link
+  trap 'kill $(jobs -p) 2> /dev/null; wait; exit 130' TERM
+  # shellcheck disable=SC2029
+  ssh "${options[@]}" "$2" "$command" < "$work/in.$1" &
+  link=$!
+  exec 9> "$work/in.$1"
+  cat "$work/script" >&9
+  wait "$link"
+  echo $? > "$work/status.$1"
+}
+
+prefix() { while IFS= read -r line || [ -n "$line" ]; do printf '%s: %s\n' "$1" "$line"; done; }
+
+trap 'kill $(jobs -p) 2> /dev/null; wait; exit 130' INT TERM HUP
+for index in "${!hosts[@]}"; do
+  host=${hosts[$index]}
+  mkfifo "$work/in.$index" || exit 125
+  if [ ${#hosts[@]} -eq 1 ]; then
+    on_host "$index" "$host" &
+  else
+    mkfifo "$work/out.$index" "$work/err.$index" || exit 125
+    prefix "$host" < "$work/out.$index" &
+    prefix "$host" < "$work/err.$index" >&2 &
+    on_host "$index" "$host" > "$work/out.$index" 2> "$work/err.$index" &
+  fi
+done
+wait
+
+first=0
+for index in "${!hosts[@]}"; do
+  status=$(cat "$work/status.$index" 2> /dev/null || echo 255)
+  [ ${#hosts[@]} -eq 1 ] || printf 'remote-run: %s: exit %s\n' "${hosts[$index]}" "$status" >&2
+  [ "$first" -ne 0 ] || first=$status
+done
+exit "$first"

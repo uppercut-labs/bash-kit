@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# background-job: start a command that outlives the shell, wait for it, and get its exit status.
+set -uo pipefail
+
+usage() {
+  cat <<'TEXT'
+Usage: background-job start [-t seconds] name -- command [argument...]
+       background-job start [-t seconds] name < script
+       background-job wait [-t seconds] [-n lines] name
+       background-job status name
+       background-job log [-n lines] name
+       background-job stop name
+       background-job list
+       background-job remove name
+
+  start    run a command, or a Bash script from standard input, in the background
+             -t  end the job after this long (default: no limit)
+  wait     wait for the job, print the end of its log and exit with its status
+             -t  give up waiting after this long (default 100); the job keeps running
+             -n  how many log lines to print (default 20)
+  status   print the state and exit like wait, without waiting
+  stop     end the job and every process in its group
+  remove   delete the record of a job that is not running
+
+Exit status of wait and status: the job's own when it has finished, 124 when it is
+still running, 125 when it ended without leaving a status, 3 when there is no such job.
+A job ended by its own time limit has the status 124 and the state "timed out".
+Records are kept in $BACKGROUND_JOB_DIR (default ~/.background-jobs).
+TEXT
+}
+
+root=${BACKGROUND_JOB_DIR:-$HOME/.background-jobs}
+
+fail() { printf 'background-job: %s\n' "$2" >&2; exit "$1"; }
+whole() { case $2 in '' | *[!0-9]*) fail 2 "$1 needs a whole number, not '$2'" ;; esac; }
+
+# A process id can be reused, so a process is identified by its id and its start time.
+start_time() { LC_ALL=C TZ=UTC0 ps -o lstart= -p "$1" 2> /dev/null | tr -s ' ' | sed 's/^ //; s/ $//'; }
+
+record() {
+  case ${1:-} in
+    '') fail 2 'a job name is needed' ;;
+    .* | *[!A-Za-z0-9._-]*) fail 2 "'$1' is not a job name: use letters, digits, dot, dash and underscore" ;;
+  esac
+  name=$1 job=$root/$1
+}
+
+existing() {
+  [ $# -le 1 ] || fail 2 "'$2' is not expected after the job name"
+  record "${1:-}"
+  [ -d "$job" ] || fail 3 "there is no job named $name"
+}
+
+alive() {
+  local pid started
+  # Another start may be writing the record right now.
+  [ -e "$job/pid" ] || sleep 1
+  read -r pid 2> /dev/null < "$job/pid" || return 1
+  [ -n "$(start_time $$)" ] || fail 1 'ps does not work here, so a job cannot be told from another process'
+  started=$(start_time "$pid")
+  [ -n "$started" ] && [ "$started" = "$(cat "$job/start" 2> /dev/null)" ]
+}
+
+# Sets state and status. The status file is read again after the process is gone, because it may finish in between.
+look() {
+  if [ ! -e "$job/status" ] && alive; then state=running status=124; return; fi
+  if [ -e "$job/status" ]; then
+    read -r status state < "$job/status"
+    state=${state:-finished}
+  else
+    state=died status=125
+  fi
+}
+
+describe() {
+  case $state in
+    running) printf '%s: running\n' "$name" ;;
+    died) printf '%s: ended without leaving a status\n' "$name" ;;
+    *) printf '%s: %s, exit %s\n' "$name" "$state" "$status" ;;
+  esac
+}
+
+# Runs as the leader of the job's process group.
+supervise() {
+  job=$1 limit=$2; shift 2
+  finish() { printf '%s\n' "$1" > "$job/status.new" && mv "$job/status.new" "$job/status"; }
+  trap 'ended=stopped' TERM
+  ended=''
+  "$@" < /dev/null &
+  local child=$! timer='' status
+  if [ "$limit" -gt 0 ]; then
+    trap 'ended="timed out"' USR1
+    (trap 'kill $(jobs -p) 2> /dev/null; exit' TERM; sleep "$limit" & wait $!; kill -s USR1 $$) > /dev/null 2>&1 &
+    timer=$!
+  fi
+  wait "$child"; status=$?
+  case $ended in
+    '')
+      [ -z "$timer" ] || kill "$timer" 2> /dev/null
+      finish "$status finished"
+      ;;
+    *)
+      if [ "$ended" = stopped ]; then finish '143 stopped'; else finish '124 timed out'; fi
+      trap '' TERM
+      kill -s TERM 0
+      sleep 2
+      kill -s KILL 0
+      ;;
+  esac
+}
+
+start() {
+  local limit=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -t) whole -t "${2:-}"; limit=$((10#$2)); shift 2 ;;
+      -*) fail 2 "unknown option $1" ;;
+      *) break ;;
+    esac
+  done
+  record "${1:-}"; shift
+  if [ "${1:-}" = -- ]; then
+    shift
+    [ $# -gt 0 ] || fail 2 'there is no command after --'
+  elif [ $# -gt 0 ]; then
+    fail 2 "put -- before the command"
+  elif [ -t 0 ]; then
+    fail 2 'give a command after --, or a script on standard input'
+  fi
+  local mask pid
+  mask=$(umask)
+  umask 077
+  mkdir -p "$root" || exit 1
+  if [ $# -eq 0 ]; then
+    incoming=$(mktemp "$root/.incoming.XXXXXX") || exit 1
+    trap 'rm -f "$incoming"' EXIT
+    cat > "$incoming" || exit 1
+    [ -s "$incoming" ] || fail 2 'the script on standard input is empty'
+  fi
+  if [ -d "$job" ]; then
+    look
+    [ "$state" != running ] || fail 1 "$name is already running"
+    clear_record
+  fi
+  # mkdir fails when another start got here first.
+  mkdir "$job" 2> /dev/null || fail 1 "$name is already being started"
+  if [ $# -eq 0 ]; then
+    mv "$incoming" "$job/script"
+    set -- "$BASH" "$job/script"
+  fi
+  printf '%q ' "$@" > "$job/command"
+  : > "$job/log"
+  umask "$mask"
+  # Job control gives the supervisor a process group of its own; nohup keeps it when the session ends.
+  set -m
+  # Bash 3.2 on macOS sometimes reports a harmless setpgid error while it forks.
+  { nohup "$BASH" "$self" supervise-internal "$job" "$limit" "$@" >> "$job/log" 2>&1 < /dev/null & } 2> /dev/null
+  pid=$!
+  set +m
+  start_time "$pid" > "$job/start"
+  if [ ! -s "$job/start" ] && [ ! -e "$job/status" ] && kill -0 "$pid" 2> /dev/null; then
+    kill -s KILL -- "-$pid"
+    clear_record
+    fail 1 'ps does not work here, so the job could not be recorded and was ended'
+  fi
+  echo "$pid" > "$job/pid"
+  disown "$pid"
+  printf '%s: started\n' "$name"
+}
+
+clear_record() {
+  rm -f "$job/script" "$job/command" "$job/log" "$job/start" "$job/pid" "$job/status" "$job/status.new"
+  rmdir "$job"
+}
+
+wait_for() {
+  local limit=100 lines=20 deadline
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -t) whole -t "${2:-}"; limit=$((10#$2)); shift 2 ;;
+      -n) whole -n "${2:-}"; lines=$((10#$2)); shift 2 ;;
+      -*) fail 2 "unknown option $1" ;;
+      *) break ;;
+    esac
+  done
+  existing "$@"
+  deadline=$((SECONDS + limit))
+  look
+  while [ "$state" = running ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 1; look; done
+  tail -n "$lines" "$job/log" 2> /dev/null
+  describe >&2
+  exit "$status"
+}
+
+stop() {
+  existing "$@"
+  look
+  if [ "$state" = running ]; then
+    local pid; pid=$(cat "$job/pid")
+    kill -s TERM "$pid" 2> /dev/null
+    for _ in 1 2 3 4 5; do kill -0 -- "-$pid" 2> /dev/null || break; sleep 1; done
+    look
+  fi
+  describe
+}
+
+self=$0
+case $self in */*) self=$(cd "$(dirname "$self")" && pwd)/$(basename "$self") ;; *) self=$(command -v "$self") ;; esac
+
+action=${1:-}
+[ $# -eq 0 ] || shift
+case $action in
+  start) start "$@" ;;
+  wait) wait_for "$@" ;;
+  status) existing "$@"; look; describe; exit "$status" ;;
+  log)
+    lines=20
+    if [ "${1:-}" = -n ]; then lines=${2:-}; whole -n "$lines"; shift 2; fi
+    existing "$@"; tail -n "$lines" "$job/log"
+    ;;
+  stop) stop "$@" ;;
+  list) for job in "$root"/*/; do [ -d "$job" ] || continue; job=${job%/} name=${job##*/}; look; describe; done ;;
+  remove)
+    existing "$@"; look
+    [ "$state" != running ] || fail 1 "$name is still running; stop it first"
+    clear_record
+    ;;
+  supervise-internal) supervise "$@" ;;
+  -h | --help) usage ;;
+  --version) echo 'background-job 1.0.0' ;;
+  '') usage >&2; exit 2 ;;
+  *) fail 2 "unknown action $action" ;;
+esac
