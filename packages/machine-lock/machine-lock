@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# machine-lock 1.0.0: lets one job at a time, or N, use something on a computer that several jobs share.
+#
+#   machine-lock run NAME [options] -- COMMAND [ARGUMENT...]    waits for a turn, runs COMMAND, gives the turn back
+#   machine-lock acquire NAME --for PID [options]               waits for a turn and holds it until PID ends
+#   machine-lock release NAME --for PID                         gives that turn back sooner
+#   machine-lock who NAME                                       prints who holds it and who waits
+#
+#   --slots N          how many may hold it at once (default 1). Every caller of NAME must say the same
+#   --wait TIME        give up after 90s, 30m or 2h; 0s does not wait at all (default: wait as long as it takes)
+#   --owner TEXT       who you are, for `who` and for those that wait (default: $MACHINE_LOCK_OWNER or your user name)
+#   --gap TIME         after a turn begins, let this much time pass before the next one begins
+#   --help, --version
+#
+# In a script, `acquire NAME --for $$` holds a turn until the script ends, however it ends. Turns are given in the order
+# the callers came. A job that already has a turn may ask again, itself or through a script it calls, and goes on at once.
+#
+# The lock is the system's own (flock), held by a process, so it is free the moment that process is gone: there is no
+# stale lock to clean up. The files are in $MACHINE_LOCK_HOME, by default ~/.local/state/machine-lock. Leave them there.
+#
+# Exit codes: run gives COMMAND's own; 75 the time in --wait passed, 2 wrong use, 3 a tool is missing.
+# `who` exits with 0 when somebody holds it and 1 when it is free.
+# Needs flock or perl; macOS has perl. Runs on bash 3.2, which macOS ships, and later, on macOS and Linux.
+set -uo pipefail
+
+ml_version=1.0.0
+ml_ticket="" # this caller's place in the queue
+
+die() {
+  printf 'machine-lock: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+usage() {
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+# seconds_of TIME: 90s, 20m, 2h or 7d in seconds; fails for anything else.
+seconds_of() {
+  [[ "$1" =~ ^([0-9]{1,9})([smhd])$ ]] || return 1
+  case "${BASH_REMATCH[2]}" in
+    s) echo $((10#${BASH_REMATCH[1]})) ;;
+    m) echo $((10#${BASH_REMATCH[1]} * 60)) ;;
+    h) echo $((10#${BASH_REMATCH[1]} * 3600)) ;;
+    d) echo $((10#${BASH_REMATCH[1]} * 86400)) ;;
+  esac
+}
+
+# span SECONDS: 45s, 12m 03s or 2h 07m.
+span() {
+  if (($1 >= 3600)); then
+    printf '%dh %02dm\n' $(($1 / 3600)) $(($1 % 3600 / 60))
+  elif (($1 >= 60)); then
+    printf '%dm %02ds\n' $(($1 / 60)) $(($1 % 60))
+  else
+    printf '%ds\n' "$1"
+  fi
+}
+
+# start_of PID: a text that stays the same for as long as the process lives and that a later process with the same number
+# does not have. Nothing for a process that is gone. Linux counts the start from boot, so a clock that is set does not
+# change it; elsewhere it is the date and time.
+start_of() {
+  local line fields boot
+  if [[ -r /proc/self/stat ]]; then
+    { read -r line <"/proc/$1/stat"; } 2>/dev/null || return 0
+    read -r -a fields <<<"${line##*) }"
+    # Some containers do not show the boot id.
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+    [[ "${fields[0]}" == Z ]] || printf '%s\n' "${fields[19]}${boot:+ $boot}"
+  else
+    LC_ALL=C TZ=UTC0 ps -o stat=,lstart= -p "$1" 2>/dev/null | awk '$1 !~ /^Z/ { print $2, $3, $4, $5, $6 }'
+  fi
+}
+
+parent_of() {
+  local line fields
+  if [[ -r /proc/self/stat ]]; then
+    { read -r line <"/proc/$1/stat"; } 2>/dev/null || return 0
+    read -r -a fields <<<"${line##*) }"
+    printf '%s\n' "${fields[1]}"
+  else
+    ps -o ppid= -p "$1" 2>/dev/null | tr -d ' '
+  fi
+}
+
+# try_lock FD: takes the lock on an open file if it is free. It belongs to the open file, so it lasts until every process
+# that has the file open under this number has closed it or is gone. That is why nothing that is started while a turn is
+# held may inherit it: each such command ends in `8>&- 9>&-`.
+try_lock() {
+  local code
+  # 1 is the answer for a lock that is taken. Anything above it is a program that does not work here, such as a flock of
+  # another Unix layer on Windows, and waiting would never end.
+  if command -v flock >/dev/null 2>&1; then
+    code=0
+    flock -n "$1" 2>/dev/null || code=$?
+    ((code > 1)) || return "$code"
+  fi
+  if command -v perl >/dev/null 2>&1; then
+    code=0
+    perl -MFcntl=:flock -e 'open(my $file, "+<&=", $ARGV[0]) or exit 2; exit(flock($file, LOCK_EX | LOCK_NB) ? 0 : 1)' "$1" || code=$?
+    ((code > 1)) || return "$code"
+  fi
+  die "neither flock nor perl can lock a file here" 3
+}
+
+# write_card FILE PID START SINCE OWNER COMMAND [KEEPER]: a card says who holds a turn or waits for one, one value a line.
+# KEEPER is the process that keeps the lock for a holder.
+write_card() {
+  local file="$1" value
+  shift
+  for value in "$@"; do printf '%s\n' "${value//$'\n'/ }"; done >"$file.new.$$" && mv -f -- "$file.new.$$" "$file"
+}
+
+# read_card FILE: sets PID, START, SINCE, OWNER, WHAT and KEEPER. False when there is none or its process is gone.
+read_card() {
+  ml_pid="" ml_start="" ml_since="" ml_owner="" ml_what="" ml_keeper=""
+  {
+    read -r ml_pid
+    read -r ml_start
+    read -r ml_since
+    read -r ml_owner
+    read -r ml_what
+    read -r ml_keeper
+  } 2>/dev/null <"$1"
+  [[ "$ml_pid" =~ ^[0-9]+$ ]] && kill -0 "$ml_pid" 2>/dev/null && [[ "$(start_of "$ml_pid")" == "$ml_start" ]]
+}
+
+# has_turn PID: whether PID, or a process it descends from, holds NAME already. That process then stays the holder.
+has_turn() {
+  local file holders=" " pid="$1"
+  for file in "$ml_home_dir/$ml_name".*.holder; do
+    if [[ -f "$file" ]] && read_card "$file"; then holders="$holders$ml_pid "; fi
+  done
+  [[ "$holders" != " " ]] || return 1
+  while [[ "$pid" =~ ^[0-9]+$ ]] && ((pid > 1)); do
+    [[ "$holders" != *" $pid "* ]] || return 0
+    pid="$(parent_of "$pid")"
+  done
+  return 1
+}
+
+# take_slot: opens a free slot's file as descriptor 9 and locks it. Sets SLOT.
+take_slot() {
+  for ((ml_slot = 1; ml_slot <= ml_slots; ml_slot++)); do
+    exec 9<>"$ml_home_dir/$ml_name.$ml_slot.lock" || die "cannot open the lock file in $ml_home_dir"
+    if try_lock 9; then return 0; fi
+    exec 9<&-
+  done
+  return 1
+}
+
+leave_queue() {
+  [[ -z "$ml_ticket" ]] || rm -f -- "$ml_ticket"
+  ml_ticket=""
+}
+
+# The card of whoever holds the slots now, for a caller that waits.
+holders_line() {
+  local file text=""
+  for file in "$ml_home_dir/$ml_name".*.holder; do
+    if [[ -f "$file" ]] && read_card "$file"; then
+      text="$text${text:+; }$ml_owner has held it for $(span $(($(date +%s) - ml_since))) (pid $ml_pid: $ml_what)"
+    fi
+  done
+  printf '%s\n' "${text:-nobody holds it}"
+}
+
+# wait_for_turn PID COMMAND: returns with a slot locked as descriptor 9, or exits with 75.
+wait_for_turn() {
+  local file ahead started=$SECONDS looks=0 said=0
+  mkdir -p -- "$ml_home_dir/$ml_name.queue" || die "cannot make $ml_home_dir"
+  trap leave_queue EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # The names sort in the order the callers came, to the second.
+  ml_ticket="$ml_home_dir/$ml_name.queue/$(printf '%012d.%010d' "$(date +%s)" $$)"
+  write_card "$ml_ticket" $$ "$(start_of $$)" "$(date +%s)" "$ml_my_owner" "$2" || die "cannot write in $ml_home_dir"
+  while :; do
+    ahead=0
+    for file in "$ml_home_dir/$ml_name.queue"/[0-9]*.*; do
+      [[ "$file" != *.new.* ]] || continue
+      [[ "$file" != "$ml_ticket" ]] || break
+      # Every look asks whether the caller is there; every tenth, whether it is still the same process.
+      if ((looks % 10 == 0)); then
+        if read_card "$file"; then ahead=$((ahead + 1)); else rm -f -- "$file"; fi
+      elif { read -r ml_pid <"$file"; } 2>/dev/null && kill -0 "$ml_pid" 2>/dev/null; then
+        ahead=$((ahead + 1))
+      fi
+    done
+    if ((ahead < ml_slots)) && take_slot; then break; fi
+    if [[ -n "$ml_wait" ]] && ((SECONDS - started >= ml_wait)); then
+      echo "machine-lock: no turn at $ml_name within $(span "$ml_wait"): $(holders_line)" >&2
+      exit 75
+    fi
+    if ((looks == 0 || SECONDS - said >= 60)); then
+      echo "machine-lock: waiting for $ml_name, place $((ahead + 1)) in the queue: $(holders_line)" >&2
+      said=$SECONDS
+    fi
+    looks=$((looks + 1))
+    if ((ahead < ml_slots)); then sleep 0.5; else sleep 1; fi
+  done
+  if ((ml_gap > 0)); then keep_gap; fi
+  leave_queue
+  trap - EXIT HUP INT TERM
+}
+
+# One caller at a time looks at when the last turn began, waits the rest of the gap and writes down its own time.
+keep_gap() {
+  local last=0
+  exec 8<>"$ml_home_dir/$ml_name.gap.lock"
+  until try_lock 8; do sleep 0.2 8>&- 9>&-; done
+  { read -r last <"$ml_home_dir/$ml_name.gap"; } 2>/dev/null
+  [[ "$last" =~ ^[0-9]+$ ]] && (($(date +%s) >= last)) || last=0
+  while (($(date +%s) - last <= ml_gap)); do sleep 0.2 8>&- 9>&-; done
+  date +%s >"$ml_home_dir/$ml_name.gap"
+  exec 8<&-
+}
+
+run() {
+  local child="" code
+  if has_turn $$; then exec "$@"; fi
+  wait_for_turn $$ "$*"
+  write_card "$ml_home_dir/$ml_name.$ml_slot.holder" $$ "$(start_of $$)" "$(date +%s)" "$ml_my_owner" "$*" $$
+  # shellcheck disable=SC2064
+  trap "rm -f -- $(printf '%q' "$ml_home_dir/$ml_name.$ml_slot.holder")" EXIT
+  # Job control gives the command a process group of its own, for the signals below. It gets no terminal to read: a group
+  # in the background that tries to is paused, and would keep the turn for good.
+  [[ ! -t 0 ]] || exec </dev/null
+  # A signal goes on to the command, and the turn stays taken until the command has really ended.
+  trap '[[ -n "$child" ]] || exit 129; kill -HUP -- "-$child" 2>/dev/null' HUP
+  trap '[[ -n "$child" ]] || exit 130; kill -INT -- "-$child" 2>/dev/null' INT
+  trap '[[ -n "$child" ]] || exit 143; kill -TERM -- "-$child" 2>/dev/null' TERM
+  set -m
+  (exec "$@") 9<&- &
+  child=$!
+  set +m
+  while :; do
+    code=0
+    wait "$child" 2>/dev/null || code=$?
+    kill -0 "$child" 2>/dev/null || break
+  done
+  exit "$code"
+}
+
+# The turn belongs to a small process in the background that has nothing to do but watch PID.
+acquire() {
+  local card="" start
+  start="$(start_of "$ml_for")"
+  [[ -n "$start" ]] || die "--for: there is no process $ml_for" 2
+  if has_turn "$ml_for"; then return 0; fi
+  wait_for_turn "$ml_for" "held for pid $ml_for"
+  card="$ml_home_dir/$ml_name.$ml_slot.holder"
+  set -m
+  (
+    looks=0
+    while kill -0 "$ml_for" 2>/dev/null; do
+      looks=$((looks + 1))
+      ((looks % 10 != 0)) || [[ "$(start_of "$ml_for")" == "$start" ]] || break
+      sleep 1 9<&-
+    done
+    rm -f -- "$card"
+  ) </dev/null >/dev/null 2>&1 &
+  write_card "$card" "$ml_for" "$start" "$(date +%s)" "$ml_my_owner" "$(command_of "$ml_for")" $!
+}
+
+command_of() {
+  if [[ -r /proc/self/cmdline ]]; then
+    tr '\0' ' ' <"/proc/$1/cmdline"
+  else
+    ps -o command= -p "$1"
+  fi 2>/dev/null | cut -c1-200
+}
+
+release() {
+  local file
+  for file in "$ml_home_dir/$ml_name".*.holder; do
+    if [[ -f "$file" ]] && read_card "$file" && [[ "$ml_pid" == "$ml_for" && "$ml_keeper" != "$ml_pid" ]]; then
+      rm -f -- "$file"
+      kill "$ml_keeper" 2>/dev/null
+      while kill -0 "$ml_keeper" 2>/dev/null; do sleep 0.1; done
+    fi
+  done
+}
+
+who() {
+  local file held=1 now
+  now="$(date +%s)"
+  for file in "$ml_home_dir/$ml_name".*.holder; do
+    if [[ -f "$file" ]] && read_card "$file"; then
+      held=0
+      printf 'held     %-8s pid %-7s %s: %s\n' "$(span $((now - ml_since)))" "$ml_pid" "$ml_owner" "$ml_what"
+    fi
+  done
+  ((held == 0)) || echo "free"
+  for file in "$ml_home_dir/$ml_name.queue"/[0-9]*.*; do
+    [[ "$file" != *.new.* && -f "$file" ]] || continue
+    if read_card "$file"; then
+      printf 'waiting  %-8s pid %-7s %s: %s\n' "$(span $((now - ml_since)))" "$ml_pid" "$ml_owner" "$ml_what"
+    fi
+  done
+  return "$held"
+}
+
+main() {
+  local action="${1:-}"
+  case "$action" in
+    -h | --help) usage; exit 0 ;;
+    --version) echo "$ml_version"; exit 0 ;;
+    run | acquire | release | who) ;;
+    *) die "say run, acquire, release or who (see --help)" 2 ;;
+  esac
+  ml_name="${2:-}"
+  [[ "$ml_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || die "a name has letters, digits, _ and -, not '$ml_name'" 2
+  shift 2
+  ml_home_dir="${MACHINE_LOCK_HOME:-${XDG_STATE_HOME:-$HOME/.local/state}/machine-lock}"
+  ml_slots=1 ml_wait="" ml_for="" ml_gap=0 ml_my_owner="${MACHINE_LOCK_OWNER:-$(id -un)}"
+  while [[ $# -gt 0 && "$1" != -- ]]; do
+    [[ -n "${2:-}" && "$2" != -- ]] || die "$1 needs a value, and -- goes before the command" 2
+    case "$1" in
+      --slots) [[ "$2" =~ ^[1-9][0-9]{0,2}$ ]] || die "--slots takes a number, not $2" 2; ml_slots="$2" ;;
+      --wait) ml_wait="$(seconds_of "$2")" || die "--wait takes a time such as 90s, 30m or 2h, not $2" 2 ;;
+      --gap) ml_gap="$(seconds_of "$2")" || die "--gap takes a time such as 5s, not $2" 2 ;;
+      --for) [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "--for takes a process number, not $2" 2; ml_for="$2" ;;
+      --owner) ml_my_owner="$2" ;;
+      *) die "unknown option $1 (see --help)" 2 ;;
+    esac
+    shift 2
+  done
+  [[ "${1:-}" != -- ]] || shift
+  if [[ "$action" == run ]]; then
+    [[ $# -gt 0 ]] || die "run: no command after --" 2
+  else
+    [[ $# -eq 0 ]] || die "$action takes no command" 2
+  fi
+  case "$action" in
+    acquire | release) [[ -n "$ml_for" ]] || die "$action needs --for PID; in a script, --for \$\$" 2 ;;
+  esac
+  command -v flock >/dev/null 2>&1 || command -v perl >/dev/null 2>&1 || die "neither flock nor perl is installed" 3
+  "$action" "$@"
+}
+
+main "$@"
