@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# download-pinned 1.0.0: downloads a file over https and keeps it only if its SHA-256 is the one you pinned.
+#
+#   download-pinned [options] URL SHA256 FILE                       download to FILE
+#   download-pinned [options] URL SHA256 [FILE] --unpack DIR        and unpack the archive into DIR
+#   download-pinned [options] --list LIST DIR [--base-url URL]      download every file a list names into DIR
+#
+#   --unpack DIR     unpack a zip or tar archive into DIR, which must be new, empty, or unpacked from this same archive
+#   --drop-top       leave out the one folder at the top of the archive that holds everything else
+#   --tries N        how often to try a download that breaks off (default 3)
+#   --force          download even when FILE already has the pinned hash
+#   --help, --version
+#
+# LIST has one file a line: the SHA-256, the name in DIR, and its URL or a path below --base-url. Blank lines and lines
+# starting with # are skipped. The whole list is checked before anything is fetched.
+#
+# The download goes to a temporary name beside FILE and takes FILE's place only after its hash matches, so FILE is never
+# a half or a wrong download. A FILE that already has the pinned hash is kept and nothing is fetched. DIR appears only
+# when the archive is completely unpacked, and holds a file .download-pinned with the archive's hash.
+#
+# Prints a line for each file: "downloaded FILE", "kept FILE", "unpacked DIR" or "kept DIR".
+# Exit codes: 0 done, 1 the download failed or was refused, 2 wrong use, 3 a tool is missing.
+# Needs curl, and unzip for a zip. Runs on bash 3.2, which macOS ships, and later, on macOS and Linux.
+set -euo pipefail
+
+VERSION=1.0.0
+PARTIAL="" # what the running step has written so far
+ARCHIVE="" # an archive that goes once it is unpacked
+
+die() {
+  printf 'download-pinned: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is not installed" 3
+}
+
+usage() {
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
+}
+
+clean_up() {
+  [[ -z "$PARTIAL" ]] || rm -rf -- "${PARTIAL:?}"
+  [[ -z "$ARCHIVE" ]] || rm -f -- "${ARCHIVE:?}"
+}
+
+sha256_of() {
+  local sum
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum="$(sha256sum <"$1")"
+  else
+    sum="$(shasum -a 256 <"$1")"
+  fi
+  printf '%s\n' "${sum%% *}"
+}
+
+# Prints the hash in lower case, without a "sha256:" in front.
+pinned_hash() {
+  local hash
+  hash="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+  hash="${hash#sha256:}"
+  [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || die "The expected SHA-256 must be 64 hexadecimal digits. Got '$1'." 2
+  printf '%s\n' "$hash"
+}
+
+require_https() {
+  [[ "$1" =~ ^[Hh][Tt][Tt][Pp][Ss]://[^/[:space:]]+[^[:space:]]*$ ]] ||
+    die "Only https downloads are allowed. Got '$1'." 2
+}
+
+# mktemp makes private files. This gives FILE the mode it would have had from any other program.
+usual_mode() {
+  chmod "$(printf '%o' $((0$1 & ~0$(umask))))" "$2"
+}
+
+# A connection that breaks off, or a server that says to come back, is worth another try. A 404 is not. --proto holds for
+# redirects too.
+fetch() {
+  local url="$1" file="$2" try status code
+  for ((try = 1; ; try++)); do
+    code=0
+    status="$(curl --fail --silent --show-error --location --proto '=https' \
+      --connect-timeout 20 --speed-limit 1 --speed-time 60 --write-out '%{http_code}' \
+      --output "$file" --url "$url")" || code=$?
+    ((code != 0)) || return 0
+    case "$status" in
+      408 | 429 | 5?? | 000 | 200) ;;
+      *) return 1 ;;
+    esac
+    # curl's codes for a protocol it was told to refuse, a disk it cannot write to and a certificate it does not trust.
+    case "$code" in 1 | 23 | 60) return 1 ;; esac
+    ((try < TRIES)) || return 1
+    echo "download-pinned: try $try of $TRIES failed; trying again in ${try}s" >&2
+    sleep "$try"
+  done
+}
+
+# save URL HASH FILE
+save() {
+  local url="$1" hash="$2" file="$3" actual
+  [[ ! -d "$file" ]] || die "This is a folder, not a file: $file"
+  if [[ -z "$FORCE" && -f "$file" && "$(sha256_of "$file")" == "$hash" ]]; then
+    echo "kept $file"
+    return 0
+  fi
+  mkdir -p -- "$(dirname -- "$file")"
+  PARTIAL="$(mktemp "$file.part.XXXXXX")"
+  fetch "$url" "$PARTIAL" || die "The download of '$url' failed."
+  actual="$(sha256_of "$PARTIAL")"
+  [[ "$actual" == "$hash" ]] || die "SHA-256 mismatch for '$url': expected $hash, got $actual. The file was discarded."
+  usual_mode 666 "$PARTIAL"
+  mv -f -- "$PARTIAL" "$file"
+  PARTIAL=""
+  echo "downloaded $file"
+}
+
+is_unpacked() {
+  [[ -f "$2/.download-pinned" && "$(cat -- "$2/.download-pinned")" == "$1" ]]
+}
+
+is_zip() {
+  [[ "$(od -An -tx1 -N2 -- "$1" | tr -d ' \n')" == 504b ]]
+}
+
+# The entries are checked before anything is written: none may have a rooted path, a drive letter or a .. segment.
+check_entries() {
+  local archive="$1" names bad
+  if is_zip "$archive"; then
+    need unzip
+    names="$(unzip -Z1 "$archive")" || die "This archive cannot be read: $archive"
+  else
+    names="$(tar -tf "$archive")" || die "This is not a zip or tar archive that can be read: $archive"
+  fi
+  [[ -n "$names" ]] || die "The archive is empty: $archive"
+  # shellcheck disable=SC1003  # a backslash, not an escaped quote
+  bad="$(tr '\\' '/' <<<"$names" | grep -E '^/|^[A-Za-z]:|(^|/)\.\.(/|$)' | head -n 1)" || true
+  [[ -z "$bad" ]] || die "The archive entry '$bad' would extract outside the destination. Nothing was kept."
+}
+
+# unpack ARCHIVE HASH DIR
+unpack() {
+  local archive="$1" hash="$2" dir="$3" source top
+  [[ ! -e "$dir" || -d "$dir" ]] || die "The destination is a file: $dir"
+  [[ ! -d "$dir" || -z "$(ls -A -- "$dir")" ]] || die "The destination is not empty: $dir"
+  check_entries "$archive"
+  mkdir -p -- "$(dirname -- "$dir")"
+  PARTIAL="$(mktemp -d "$dir.part.XXXXXX")"
+  mkdir "$PARTIAL/files"
+  if is_zip "$archive"; then
+    # unzip exits with 1 when it unpacked everything and has a remark about the archive.
+    unzip -q -o "$archive" -d "$PARTIAL/files" </dev/null || [[ $? -eq 1 ]] || die "Unpacking failed: $archive"
+  else
+    # -o keeps the files yours when root unpacks them. In GNU tar and in the Mac's it means the same.
+    tar -xof "$archive" -C "$PARTIAL/files" || die "Unpacking failed: $archive"
+  fi
+  source="$PARTIAL/files"
+  if [[ -n "$DROP_TOP" ]]; then
+    top="$(ls -A -- "$source")"
+    [[ "$top" != *$'\n'* && -d "$source/$top" ]] || die "--drop-top: the archive does not have one folder at the top"
+    source="$source/$top"
+  fi
+  printf '%s\n' "$hash" >"$source/.download-pinned"
+  usual_mode 777 "$source"
+  [[ ! -d "$dir" ]] || rmdir -- "$dir"
+  mv -- "$source" "$dir"
+  rm -rf -- "${PARTIAL:?}"
+  PARTIAL=""
+  echo "unpacked $dir"
+}
+
+# one URL HASH FILE DIR, where FILE or DIR may be empty
+one() {
+  local url="$1" hash file="$3" dir="$4"
+  require_https "$url"
+  hash="$(pinned_hash "$2")" || exit $?
+  if [[ -n "$file" ]]; then
+    save "$url" "$hash" "$file"
+    [[ -n "$dir" ]] || return 0
+  fi
+  if is_unpacked "$hash" "$dir"; then
+    echo "kept $dir"
+  elif [[ -n "$file" ]]; then
+    unpack "$file" "$hash" "$dir"
+  else
+    # The archive itself was not asked for, so it goes once it is unpacked.
+    mkdir -p -- "$(dirname -- "$dir")"
+    ARCHIVE="$(mktemp "$dir.archive.XXXXXX")"
+    save "$url" "$hash" "$ARCHIVE" >/dev/null
+    unpack "$ARCHIVE" "$hash" "$dir"
+  fi
+}
+
+# list LIST DIR BASE_URL
+list() {
+  local list="$1" dir="$2" base="$3" hash name url extra seen=" " number=0 i
+  local hashes=() names=() urls=()
+  [[ -r "$list" ]] || die "The list cannot be read: $list" 2
+  while read -r hash name url extra || [[ -n "$hash" ]]; do
+    number=$((number + 1))
+    url="${url%$'\r'}"
+    [[ -n "$hash" && "$hash" != $'\r' && "$hash" != \#* ]] || continue
+    [[ -n "$url" && -z "$extra" ]] || die "$list:$number: a line is a SHA-256, a name and a URL" 2
+    [[ "$name" != */* && "$name" != *\\* && "$name" != . && "$name" != .. ]] ||
+      die "$list:$number: not a plain file name: $name" 2
+    [[ "$seen" != *" $name "* ]] || die "$list:$number: $name is listed twice" 2
+    seen="$seen$name "
+    if [[ "$url" != *://* ]]; then
+      [[ -n "$base" ]] || die "$list:$number: $url needs --base-url" 2
+      url="${base%/}/$url"
+    fi
+    require_https "$url"
+    hash="$(pinned_hash "$hash")" || exit $?
+    hashes+=("$hash") names+=("$name") urls+=("$url")
+  done <"$list"
+  ((${#names[@]} > 0)) || die "The list names no files: $list" 2
+  for ((i = 0; i < ${#names[@]}; i++)); do save "${urls[i]}" "${hashes[i]}" "$dir/${names[i]}"; done
+}
+
+main() {
+  local arguments=() dir="" list_file="" base=""
+  FORCE="" DROP_TOP="" TRIES=3
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help) usage; exit 0 ;;
+      --version) echo "$VERSION"; exit 0 ;;
+      --force) FORCE=1; shift; continue ;;
+      --drop-top) DROP_TOP=1; shift; continue ;;
+      --unpack | --list | --base-url | --tries) [[ -n "${2:-}" ]] || die "$1 needs a value" 2 ;;
+      -*) die "unknown option $1 (see --help)" 2 ;;
+      *) arguments+=("$1"); shift; continue ;;
+    esac
+    case "$1" in
+      --unpack) dir="${2%/}" ;;
+      --list) list_file="$2" ;;
+      --base-url) base="$2" ;;
+      --tries) [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "--tries takes a number, not $2" 2; TRIES="$2" ;;
+    esac
+    shift 2
+  done
+  need curl
+  trap clean_up EXIT
+  if [[ -n "$list_file" ]]; then
+    [[ ${#arguments[@]} -eq 1 && -z "$dir$DROP_TOP" ]] ||
+      die "with --list, give one folder and no --unpack (see --help)" 2
+    list "$list_file" "${arguments[0]%/}" "$base"
+  else
+    [[ -z "$base" ]] || die "--base-url goes with --list" 2
+    [[ -z "$DROP_TOP" || -n "$dir" ]] || die "--drop-top goes with --unpack" 2
+    [[ ${#arguments[@]} -eq 3 || (${#arguments[@]} -eq 2 && -n "$dir") ]] ||
+      die "give a URL, a SHA-256 and a file (see --help)" 2
+    one "${arguments[0]}" "${arguments[1]}" "${arguments[2]:-}" "$dir"
+  fi
+}
+
+main "$@"
