@@ -18,7 +18,7 @@ chmod +x ~/.local/bin/background-job.new
 mv ~/.local/bin/background-job.new ~/.local/bin/background-job
 ```
 
-These lines also update an older version while its jobs run. Keep the `mv`: a job that 1.0.0 started still reads its script file when it ends, and must not find another version in it. Records and running jobs of 1.0.0 work with 1.1.0.
+These lines also update an older version while its jobs run. Records and running jobs of 1.0.0 work with 1.1.0.
 
 ## Use
 

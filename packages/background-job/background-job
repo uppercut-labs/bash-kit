@@ -154,6 +154,11 @@ tree_of() {
 
 look_at_tree() { tree_of "$@" > "$3.$bj_looker" && mv -f "$3.$bj_looker" "$3"; }
 
+# When a job of 1.0.0 ends, its supervisor reads its script on from byte 7546. If this file has taken the place of that
+# script, that is in the next line, and the one after it ends the supervisor.
+#######################################################################################################################
+[ "${action:-}" != supervise-internal ] || exit 0
+
 # stop_tree GROUP CHILD FILE: TERM once for each process, and KILL after 2 seconds for what is left. CONT lets a paused
 # process see the TERM. False when the processes cannot be listed.
 stop_tree() {

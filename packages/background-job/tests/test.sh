@@ -135,6 +135,10 @@ is 'a job that 1.0.0 still runs' '124:old: running' "$status:$out"
 run bj stop old
 is 'can be stopped' 'old: stopped, exit 143' "$out"
 
+run env action=supervise-internal "$BASH" -c "$(tail -c +7547 "$here/background-job")" "$here/background-job" supervise-internal "$old" 0 true
+is 'a supervisor of 1.0.0 that reads on in this file does nothing' '0::' "$status:$out:$err"
+is 'from where it reads on' '#' "$(tail -c +7547 "$here/background-job" | head -c 1)"
+
 bj start silent -i 1 -- true > /dev/null 2>&1
 is 'options of start come before the name' 2 $?
 bj start -i 2 silent -- sh -c 'echo last words; sleep 41' > /dev/null
