@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Stand-in for macOS launchctl. It loads real property lists and runs their programs as real processes.
+
+Where its answers come from:
+
+Seen in the output of a real Mac, quoted in public reports or in scripts that ran on one:
+  Bootstrap failed: 5: Input/output error, with the line "Try re-running the command as root for richer
+      errors.", exit 5: bootstrap while the job is loaded or on its way out, or when the file is not valid
+  Bootstrap failed: 37: Operation already in progress: the same, on newer versions
+  Bootstrap failed: 125: Domain does not support specified action: nobody is signed in at the desktop
+  Boot-out failed: 3: No such process, exit 3: bootout of a job that is not loaded
+  Boot-out failed: 36: Operation now in progress: bootout returned while the job is on its way out
+  Bad request. / Could not find service "x" in domain for user gui: 501: print of a job that is not loaded, exit 113
+  Could not print domain: 125: Domain does not support specified action: print of gui/501 with nobody signed in
+  last exit code = 78: EX_CONFIG: the program does not exist
+  last exit code = (never exited), and "not running" and "spawn scheduled" as states
+  last terminating signal = Abort trap: 6, in place of the last exit code: a signal ended the job
+  Aqua and Background: managername in the desktop session and over ssh
+  "label" => disabled, and => true on older versions: print-disabled
+  path, state, program, active count, runs, pid, last exit code, domain, asid, job state: lines of print
+  bootout returns before the job is gone: described by several people who had to wait for it
+
+From Apple's manual pages launchctl(1) and launchd.plist(5):
+  a non-zero exit status is an error code, print is not an interface, what RunAtLoad, KeepAlive, StartInterval
+  and SuccessfulExit do, SIGTERM and then SIGKILL after ExitTimeOut, 10 seconds between two starts
+
+Not from a source, only from general knowledge of the tool:
+  the order of the lines, the blocks for arguments and environment, exit 122 for a file that others can write to,
+  exit 125 for printing a missing domain
+
+Switches, as files in $STAND_IN: no-desktop, disabled, disabled-old, unload-seconds, bootstrap-37, bootout-36,
+bootout-refused, refused-key, no-state. Every call is written to $STAND_IN/calls.
+"""
+
+import json
+import os
+import plistlib
+import pwd
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(os.environ.get("STAND_IN", "/nonexistent"))
+THROTTLE = 2  # launchd waits 10 seconds between two starts
+
+
+def switch(name, default=None):
+    file = ROOT / name
+    return (file.read_text().strip() or "yes") if file.exists() else default
+
+
+def die(status, *lines):
+    print("\n".join(lines), file=sys.stderr)
+    sys.exit(status)
+
+
+def split(target):
+    parts = target.split("/")
+    size = 1 if parts[0] == "system" else 2
+    return "/".join(parts[:size]), "/".join(parts[size:])
+
+
+def home(domain, label):
+    return ROOT / "jobs" / domain.replace("/", "_") / label
+
+
+def described(domain):
+    kind, _, uid = domain.partition("/")
+    return {"system": "system", "user": f"uid: {uid}", "gui": f"user gui: {uid}"}[kind]
+
+
+def not_found(domain, label):
+    return f'Could not find service "{label}" in domain for {described(domain)}'
+
+
+def save(folder, record):
+    new = folder / "job.new"
+    new.write_text(json.dumps(record))
+    new.replace(folder / "job.json")
+
+
+def bootstrap(domain, file):
+    if domain.startswith("gui/") and switch("no-desktop"):
+        die(125, "Bootstrap failed: 125: Domain does not support specified action")
+    failed = ["Bootstrap failed: 5: Input/output error", "Try re-running the command as root for richer errors."]
+    if os.stat(file).st_mode & 0o022:
+        die(122, "Bootstrap failed: 122: Path had bad ownership/permissions")
+    try:
+        with open(file, "rb") as source:
+            job = plistlib.load(source)
+        label = job["Label"]
+    except Exception:
+        die(5, *failed)
+    if label in (switch("disabled", ""), switch("disabled-old", "")) or switch("refused-key", "") in job:
+        die(5, *failed)
+    folder = home(domain, label)
+    if folder.exists():
+        if switch("bootstrap-37"):
+            die(37, "Bootstrap failed: 37: Operation already in progress")
+        die(5, *failed)
+    folder.mkdir(parents=True)
+    save(folder, {"path": os.path.abspath(file), "state": "not running", "pid": None, "runs": 0, "exit": None})
+    if os.fork() == 0:
+        os.setsid()
+        for name in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(name, signal.SIG_DFL)  # launchd's jobs do not inherit what the caller ignores
+        quiet = os.open(os.devnull, os.O_RDWR)
+        for descriptor in (0, 1, 2):
+            os.dup2(quiet, descriptor)
+        try:
+            supervise(folder, job, domain)
+        finally:
+            os._exit(0)
+
+
+def start(job, domain):
+    account = pwd.getpwnam(job["UserName"]) if "UserName" in job else None
+
+    def prepare():
+        os.setsid()
+        if account and os.getuid() == 0:
+            os.setgid(account.pw_gid)
+            os.setuid(account.pw_uid)
+        try:
+            for descriptor, key in ((1, "StandardOutPath"), (2, "StandardErrorPath")):
+                if key in job:
+                    os.dup2(os.open(job[key], os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644), descriptor)
+            os.chdir(job.get("WorkingDirectory", "/"))
+        except OSError:
+            os._exit(78)
+
+    environment = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": os.environ["HOME"], "XPC_SERVICE_NAME": job["Label"]}
+    environment.update(job.get("EnvironmentVariables", {}))
+    try:
+        return subprocess.Popen(
+            job["ProgramArguments"], env=environment, preexec_fn=prepare,
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+
+
+def supervise(folder, job, domain):
+    record = json.loads((folder / "job.json").read_text())
+    keep = job.get("KeepAlive", False)
+    every = job.get("StartInterval")
+    process = None
+    now = time.monotonic
+    due = now() if job.get("RunAtLoad") or keep else (now() + every if every else None)
+    while True:
+        if (folder / "bootout").exists():
+            if process and process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(job.get("ExitTimeOut", 5))
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+            time.sleep(float(switch("unload-seconds", "1")))
+            for name in ("bootout", "kick", "job.json", "job.new"):
+                (folder / name).unlink(missing_ok=True)
+            folder.rmdir()
+            return
+        if process and process.poll() is not None:
+            code = process.returncode
+            process = None
+            record.update(state="not running", pid=None, exit=str(code), signal=None)
+            if code < 0:
+                record["signal"] = f"{signal.strsignal(-code).split(':')[0]}: {-code}"  # macOS adds the number itself
+            if code == 78:
+                record["exit"] = "78: EX_CONFIG"
+            again = keep is True or (isinstance(keep, dict) and code != 0)
+            if again:
+                record["state"] = "spawn scheduled"
+                due = now() + THROTTLE
+            elif every:
+                due = now() + every
+            save(folder, record)
+        if (folder / "kick").exists():
+            (folder / "kick").unlink()
+            due = now()
+        if process is None and due is not None and now() >= due:
+            due = None
+            process = start(job, domain)
+            record["runs"] += 1
+            if process is None:
+                record.update(state="not running", pid=None, exit="78: EX_CONFIG")
+            else:
+                record.update(state="running", pid=process.pid)
+            save(folder, record)
+        time.sleep(0.05)
+
+
+def bootout(target):
+    if switch("bootout-refused"):
+        die(1, "Boot-out failed: 1: Operation not permitted")
+    folder = home(*split(target))
+    if not folder.exists():
+        die(3, "Boot-out failed: 3: No such process")
+    (folder / "bootout").touch()
+    if switch("bootout-36"):
+        die(36, "Boot-out failed: 36: Operation now in progress")
+
+
+def show(target):
+    domain, label = split(target)
+    if not label:
+        if domain.startswith("gui/") and switch("no-desktop"):
+            die(125, "Could not print domain: 125: Domain does not support specified action")
+        print(f"{domain} = {{\n\ttype = login\n}}")
+        return
+    folder = home(domain, label)
+    try:
+        record = json.loads((folder / "job.json").read_text())
+        with open(record["path"], "rb") as source:
+            job = plistlib.load(source)
+    except FileNotFoundError:
+        if folder.exists():
+            record, job = {"path": "", "state": "not running", "pid": None, "runs": 0, "exit": None}, {}
+        else:
+            die(113, "Bad request.", not_found(domain, label))
+    print(f"{target} = {{")
+    print(f"\tactive count = {1 if record['pid'] else 0}")
+    print(f"\tpath = {record['path']}")
+    print("\ttype = LaunchAgent" if domain != "system" else "\ttype = LaunchDaemon")
+    if not switch("no-state"):
+        print(f"\tstate = {record['state']}")
+    print(f"\n\tprogram = {(job.get('ProgramArguments') or [''])[0]}")
+    print("\targuments = {")
+    for argument in job.get("ProgramArguments", []):
+        print(f"\t\t{argument}")
+    print("\t}\n\n\tenvironment = {")
+    for name, value in job.get("EnvironmentVariables", {}).items():
+        print(f"\t\t{name} => {value}")
+    print("\t}\n")
+    print(f"\tdomain = {domain} [100003]\n\tasid = 100003")
+    print(f"\truns = {record['runs']}")
+    if record["pid"]:
+        print(f"\tpid = {record['pid']}")
+    if record.get("signal"):
+        print(f"\tlast terminating signal = {record['signal']}")
+    else:
+        print(f"\tlast exit code = {record['exit'] or '(never exited)'}")
+    print(f"\n\tresource coalition = {{\n\t\tstate = active\n\t\tactive count = 1\n\t}}\n\n\tjob state = {record['state']}\n}}")
+
+
+def main():
+    action, *rest = sys.argv[1:]
+    if action == "managername":
+        print("Aqua")
+        return
+    with open(ROOT / "calls", "a") as calls:
+        calls.write(" ".join([action, *rest]) + "\n")
+    if action == "bootstrap" and len(rest) == 2:
+        bootstrap(*rest)
+    elif action == "bootout" and len(rest) == 1:
+        bootout(rest[0])
+    elif action == "print" and len(rest) == 1:
+        show(rest[0])
+    elif action == "print-disabled" and len(rest) == 1:
+        print("disabled services = {")
+        if switch("disabled"):
+            print(f'\t"{switch("disabled")}" => disabled')
+        if switch("disabled-old"):
+            print(f'\t"{switch("disabled-old")}" => true')
+        print('\t"com.example.other" => enabled\n}')
+    elif action == "kickstart" and len(rest) == 1:
+        folder = home(*split(rest[0]))
+        if not folder.exists():
+            die(113, not_found(*split(rest[0])))
+        (folder / "kick").touch()
+    else:
+        die(64, f"stand-in launchctl: {sys.argv[1:]} is not covered")
+
+
+main()

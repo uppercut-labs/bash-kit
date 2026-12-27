@@ -1,0 +1,3 @@
+#!/bin/sh
+# The account the tests pretend to be: "id -u" says STAND_IN_UID. Anything else is the real answer.
+if [ "$*" = -u ] && [ -n "${STAND_IN_UID:-}" ]; then echo "$STAND_IN_UID"; else PATH=/usr/bin:/bin exec id "$@"; fi
