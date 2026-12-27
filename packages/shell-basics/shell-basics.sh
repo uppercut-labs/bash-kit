@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# shell-basics.sh 1.0.0: the helpers most Bash scripts start with.
+# shell-basics.sh 1.0.1: the helpers most Bash scripts start with.
 #
 # Copy this file next to your scripts and source it. It sets no shell options and defines only the functions below.
 # It runs on the bash 3.2 that macOS ships and on later versions, with the macOS and the Linux command line tools.
@@ -41,7 +41,7 @@ usage_from_header() {
     /^#/ { sub(/^# ?/, ""); print; found = 1; next }
     !found && (/^[[:space:]]*$/ || /^set [-+]/) { next }
     { exit }
-    END { exit !found }' "${1:-$0}" || {
+    END { exit !found }' <"${1:-$0}" || {
     printf '%s: no comment at the top to show as help\n' "${1:-$0}" >&2
     return 1
   }
@@ -64,8 +64,8 @@ mtime_of() {
 }
 
 # The script's own EXIT trap, if it set one before the first call, still runs, and runs first. A script that sets one
-# later must call shell_basics_remove_temp_dirs in it. In bash 3.2 a background job needs parentheses, `( work ) &`, or
-# its EXIT trap never runs.
+# later must call shell_basics_remove_temp_dirs in it. A loop at the end of a pipe needs parentheses,
+# `| ( while ... )`, or its EXIT trap never runs. In bash 3.2 so does anything else in a pipe or in the background.
 # The local names are long because VARIABLE is set by name, and a local of the same name would swallow it.
 make_temp_dir() {
   local shell_basics_dir shell_basics_trap
@@ -101,29 +101,42 @@ shell_basics_remove_temp_dirs() {
 }
 
 # Takes the last line for KEY, as a shell that sourced the file would. A leading `export`, one pair of quotes around the
-# value, Windows line ends and a byte order mark are left out; everything else, a # included, is part of the value.
-# Fails when the key is missing or has no value. Its messages never show a value.
+# value, a note after a space and a #, Windows line ends and a byte order mark are left out. Nothing is expanded.
+# Fails when the key is missing, has no value, or has a quote that does not end the value on the same line, since part
+# of a key is worse than none. Its messages never show a value.
 env_value() {
-  local file="$1" key="$2" line name value="" count=0
+  local file="$1" key="$2" line name value="" quote rest count=0
   [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { printf 'env_value: not a key: %s\n' "$key" >&2; return 1; }
   [[ -f "$file" && -r "$file" ]] || { printf 'env_value: cannot read %s\n' "$file" >&2; return 1; }
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line#$'\xef\xbb\xbf'}"
-    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=(.*)$ ]] || continue
-    name="${BASH_REMATCH[2]}"
-    [[ "$name" == "$key" ]] || continue
-    value="${BASH_REMATCH[3]}"
+    # The expression sees only what is before the =, because it fails on a value that is not UTF-8.
+    name="${line%%=*}"
+    [[ "$name" != "$line" ]] || continue
+    [[ "$name" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*$ ]] || continue
+    [[ "${BASH_REMATCH[2]}" == "$key" ]] || continue
+    value="${line#*=}"
     count=$((count + 1))
   done <"$file"
   ((count > 0)) || { printf 'env_value: %s has no %s\n' "$file" "$key" >&2; return 1; }
   ((count == 1)) || printf 'env_value: %s sets %s %s times; using the last\n' "$file" "$key" "$count" >&2
-  # Spaces around the value go, and with them the \r of a Windows line end.
-  value="${value#"${value%%[![:space:]]*}"}"
-  value="${value%"${value##*[![:space:]]}"}"
-  case "$value" in
-    \"*\" | \'*\') ((${#value} < 2)) || value="${value:1:${#value}-2}" ;;
-  esac
-  [[ -n "$value" ]] || { printf 'env_value: %s is empty in %s\n' "$key" "$file" >&2; return 1; }
+  rest="${value#"${value%%[![:space:]]*}"}"
+  quote="${rest:0:1}"
+  if [[ "$quote" == \" || "$quote" == \' ]]; then
+    value="${rest:1}"
+    rest="${value#*"$quote"}"
+    if [[ "$value" != *"$quote"* || ! "$rest" =~ ^[[:space:]]*(#|$) ]]; then
+      printf 'env_value: the quotes of %s in %s do not close at the end of its line\n' "$key" "$file" >&2
+      return 1
+    fi
+    value="${value%%"$quote"*}"
+  else
+    value="${value%%[[:space:]]#*}"
+    # Spaces around the value go, and with them the \r of a Windows line end.
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  [[ "$value" == *[![:space:]]* ]] || { printf 'env_value: %s is empty in %s\n' "$key" "$file" >&2; return 1; }
   printf '%s\n' "$value"
 }
 
@@ -131,7 +144,7 @@ env_value() {
 # they are, a symbolic link to the file stays a link, and nothing is written when nothing changes. A file whose markers
 # do not pair up is refused, since there is no telling where the block ends.
 marked_block() {
-  local file="$1" name="$2" text link new links=0
+  local file="$1" name="$2" text link new links=0 status=0
   text="$(cat)"
   while [[ -L "$file" ]]; do
     links=$((links + 1))
@@ -148,18 +161,22 @@ marked_block() {
   fi
   [[ -f "$file" ]] || { printf 'marked_block: not a file: %s\n' "$file" >&2; return 1; }
   new="$(mktemp "$file.XXXXXX")" || return 1
-  if ! { cp -p -- "$file" "$new" && BLOCK_NAME="$name" BLOCK_TEXT="$text" awk '
+  # awk gets the file on standard input: it takes a name with an = in it for a setting, and would read nothing.
+  cp -p -- "$file" "$new" && BLOCK_NAME="$name" BLOCK_TEXT="$text" awk '
     function put() {
       if (ENVIRON["BLOCK_TEXT"] != "" && !done) { print first; print ENVIRON["BLOCK_TEXT"]; print last }
       done = 1
     }
     BEGIN { first = "# >>> " ENVIRON["BLOCK_NAME"] " >>>"; last = "# <<< " ENVIRON["BLOCK_NAME"] " <<<" }
-    $0 == first { if (inside) exit (bad = 1); inside = 1; put(); next }
-    $0 == last { if (!inside) exit (bad = 1); inside = 0; next }
+    $0 == first { if (inside) { bad = 1; exit } inside = 1; put(); next }
+    $0 == last { if (!inside) { bad = 1; exit } inside = 0; next }
     !inside { print }
-    END { if (bad || inside) exit 1; put() }' "$file" >"$new"; }; then
+    END { if (bad || inside) exit 3; put() }' <"$file" >"$new" || status=$?
+  if ((status != 0)); then
     rm -f -- "$new"
-    printf 'marked_block: the "%s" markers in %s do not pair up; nothing was changed\n' "$name" "$file" >&2
+    text="could not be written"
+    ((status != 3)) || text="do not pair up"
+    printf 'marked_block: the "%s" markers in %s %s; nothing was changed\n' "$name" "$file" "$text" >&2
     return 1
   fi
   if cmp -s -- "$file" "$new"; then rm -f -- "$new"; else mv -f -- "$new" "$file"; fi
