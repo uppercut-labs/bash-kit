@@ -8,6 +8,7 @@ Small, focused Bash commands from Uppercut Labs. Every command started at versio
 | [`background-job`](packages/background-job) | Starts a command that outlives the shell, here or on another host, waits for it, and returns its exit status | macOS and Linux; from Git Bash with `--on` |
 | [`run-limited`](packages/run-limited) | Runs a command and stops it, with everything it started, at a time or memory limit | macOS and Linux |
 | [`machine-lock`](packages/machine-lock) | Lets one job at a time, or N, use something that several jobs on a computer share | macOS, Linux and Git Bash |
+| [`launchd-job`](packages/launchd-job) | Installs, restarts, checks, runs and removes a launchd job you own, and watches it come up | macOS |
 | [`download-pinned`](packages/download-pinned) | Downloads a file over https and keeps it only if its SHA-256 is the pinned one | macOS, Linux and Git Bash |
 | [`managed-copies`](packages/managed-copies) | Ties files copied from another repository to their version, and merges newer versions with local edits | macOS, Linux and Git Bash |
 | [`env-file`](packages/env-file) | Reads named keys from a .env file without printing a value, and runs a command with only those keys | macOS, Linux and Git Bash |
@@ -29,7 +30,7 @@ You need [ShellCheck](https://www.shellcheck.net):
 tools/check.sh
 ```
 
-`BASHES="/bin/bash /opt/homebrew/bin/bash" tools/check.sh` runs the tests under more than one Bash. Some tests need `curl`, `openssl`, `unzip`, `git` and `jq`; those that would use `zip`, `perl`, `python3` or `zsh` are left out when it is missing.
+`BASHES="/bin/bash /opt/homebrew/bin/bash" tools/check.sh` runs the tests under more than one Bash. Some tests need `curl`, `openssl`, `unzip`, `git`, `jq` and `python3`; those that would use `zip`, `perl` or `zsh` are left out when it is missing.
 
 `tools/release_gate.py` is the one file that is not Bash: a Python 3 script that scans the source, the history and the released file. See [RELEASING.md](RELEASING.md) for how a version is released.
 

@@ -1,0 +1,706 @@
+#!/usr/bin/env bash
+# launchd-job 1.0.0: installs, restarts, checks, runs and removes a launchd job you own on a Mac.
+set -uo pipefail
+
+usage() {
+  cat <<'TEXT'
+Usage: launchd-job install [option]... label -- command [argument...]
+       launchd-job restart [--health url] [--wait seconds] label
+       launchd-job stop label
+       launchd-job status label
+       launchd-job log [-n lines] label
+       launchd-job run [--time-limit seconds] label
+       launchd-job once [option]... -- command [argument...]
+       launchd-job remove [--adopt-existing] label
+
+  install   write the property list, take out the old job, wait until it is gone, load the new one
+            and watch it come up
+  restart   do the same with the property list that is there, also after stop
+  stop      take the job out and wait until it is gone. It loads again at the next sign-in or start
+  run       start an installed job now, wait for it and return its exit status
+  once      run a command under launchd one time and return its exit status, for example in the
+            desktop session, where the login keychain is open
+  remove    stop the job and delete its property list. The log stays
+
+Who it runs as and where, for install and once:
+  --domain gui          this account while it is signed in at the desktop (default)
+  --domain user         this account, also without a desktop
+  --domain system       the whole Mac, from start-up. Needs sudo and --user
+  --user name           the account a system job runs as
+
+When it runs, for install (at least one):
+  --at-load             when it is loaded: now, and at each sign-in or start
+  --keep-alive          always. launchd starts it again whenever it ends
+  --restart-on-failure  always, but a run that exits with 0 is left alone
+  --repeat-every n      every n seconds
+  --daily-at HH:MM      at this local time each day. Can be repeated
+
+How it runs, for install and once:
+  --env NAME=value      an environment variable. NAME alone takes the value from your environment
+  --directory path      the working directory (install: none, once: the current one)
+  --set KEY=value       another launchd.plist key, such as Nice=10 or ProcessType=Background
+
+For install:
+  --log file            where its output goes (default ~/Library/Logs/<label>.log)
+  --health url          wait until this address answers
+  --wait seconds        how long it may take to come up (default 30)
+  --adopt-existing      replace a job with this label that runs another command
+  --dry-run             print the property list and change nothing
+
+  --unload-wait seconds how long the old job may take to go (default 70), wherever one is taken out
+  --time-limit seconds  how long run and once wait (default 900)
+
+Exit status: 0 it worked. 1 it was refused or the job did not come up. 2 wrong usage. 3 there is no
+such job. 4 the property list is there, but the job is not loaded. run and once give the job's own
+status, 124 when the time limit passed, 125 when nobody can say how it ended.
+TEXT
+}
+
+note() { printf 'launchd-job: %s\n' "$1" >&2; }
+fail() { note "$2"; exit "$1"; }
+whole() { case $2 in '' | *[!0-9]*) fail 2 "$1 needs a whole number, not '$2'" ;; esac; }
+
+# ---- What launchctl says ------------------------------------------------------------------------------
+
+loaded() { launchctl print "$1" > /dev/null 2>&1; }
+
+# A field of the service itself. The blocks inside the output repeat names such as "state", and an argument
+# can hold any text, so only lines as far in as the first one count.
+field() {
+  LC_ALL=C awk -v name="$1 = " '
+    { match($0, /^[ \t]*/) }
+    !found && RLENGTH > 0 { found = 1; indent = substr($0, 1, RLENGTH) }
+    found && index($0, indent name) == 1 { print substr($0, length(indent name) + 1); exit }
+  ' <<< "$info"
+}
+
+# Sets state, pid, runs, exited and ended (exited in words) for a loaded service. Apple says the format of this
+# output may change, so a field that is not there stays empty and nothing is guessed from it.
+look() {
+  info=$(launchctl print "$1" 2> /dev/null) || return 1
+  state=$(field state) pid=$(field pid) runs=$(field runs) exited=$(field 'last exit code')
+  exited=${exited%%:*} # "78: EX_CONFIG"
+  case $exited in *[!0-9]*) exited='' ;; esac # "(never exited)"
+  ended="exit $exited"
+  # A run that a signal ended has this line in place of the exit code: "Killed: 9", "Abort trap: 6".
+  signal=$(field 'last terminating signal') number=${signal##*: }
+  case $number in '' | *[!0-9]*) ;; *) exited=$((128 + number)) ended="signal $number (${signal%: *})" ;; esac
+  case $runs in *[!0-9]*) runs='' ;; esac
+}
+
+# bootout returns before the job is gone, and until then bootstrap fails with "5: Input/output error".
+just_left=no
+unload() {
+  local target=$1 said code deadline
+  loaded "$target" || return 0
+  just_left=yes
+  said=$(launchctl bootout "$target" 2>&1); code=$?
+  case $code in
+    0 | 3 | 36) ;; # done, already gone, in progress
+    *)
+      loaded "$target" || return 0
+      note "launchctl could not take out $target: $said"
+      return 1
+      ;;
+  esac
+  deadline=$((SECONDS + unload_wait))
+  while loaded "$target"; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      note "$target is still loaded $unload_wait seconds after bootout"
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
+load() {
+  local domain=$1 file=$2 said code deadline=$SECONDS
+  [ "$just_left" = no ] || deadline=$((SECONDS + 10))
+  while :; do
+    said=$(launchctl bootstrap "$domain" "$file" 2>&1); code=$?
+    [ "$code" -ne 0 ] || return 0
+    case $code in 5 | 37) ;; *) break ;; esac # what a job that is still on its way out gives, among other things
+    [ "$SECONDS" -lt "$deadline" ] || break
+    sleep 1
+  done
+  note "launchd did not load $file: $(tr '\n' ' ' <<< "$said")"
+  # Newer versions say "=> disabled", older ones "=> true".
+  case $(launchctl print-disabled "$domain" 2> /dev/null | grep -F "\"$label\" => ") in
+    *disabled | *true) note "$label is disabled in $domain. To allow it: launchctl enable $domain/$label" ;;
+  esac
+  return 1
+}
+
+# ---- Property lists -----------------------------------------------------------------------------------
+
+key() { printf '  <key>%s</key>\n' "$1"; } # never holds a character that XML treats specially
+string() {
+  local value
+  value=$(printf '%s.' "$2" | LC_ALL=C sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g') # the dot keeps new lines at the end
+  printf '%s<string>%s</string>\n' "$1" "${value%.}"
+}
+clock() { printf '    <dict><key>Hour</key><integer>%d</integer><key>Minute</key><integer>%d</integer></dict>\n' "$1" "$2"; }
+
+# Reads the options' variables and prints the property list.
+render() {
+  local item value
+  cat <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by launchd-job -->
+<plist version="1.0">
+<dict>
+XML
+  key Label; string '  ' "$label"
+  key ProgramArguments; echo '  <array>'
+  for item in "${command[@]}"; do string '    ' "$item"; done
+  echo '  </array>'
+  if [ "$domain_kind" = system ]; then
+    key UserName; string '  ' "$user"
+  else
+    # Without this, the job is also loaded into the account's other sessions.
+    key LimitLoadToSessionType
+    if [ "$domain_kind" = gui ]; then string '  ' Aqua; else string '  ' Background; fi
+  fi
+  if [ "${#environment[@]}" -gt 0 ]; then
+    key EnvironmentVariables; echo '  <dict>'
+    for item in "${environment[@]}"; do printf '  '; key "${item%%=*}"; string '    ' "${item#*=}"; done
+    echo '  </dict>'
+  fi
+  [ -z "$directory" ] || { key WorkingDirectory; string '  ' "$directory"; }
+  case $keep in
+    always) key KeepAlive; echo '  <true/>' ;;
+    failure) key KeepAlive; echo '  <dict><key>SuccessfulExit</key><false/></dict>' ;;
+  esac
+  [ "$at_load" = no ] || { key RunAtLoad; echo '  <true/>'; }
+  [ -z "$every" ] || { key StartInterval; printf '  <integer>%d</integer>\n' "$every"; }
+  if [ "${#daily[@]}" -gt 0 ]; then
+    key StartCalendarInterval; echo '  <array>'
+    for item in "${daily[@]}"; do clock "$((10#${item%:*}))" "$((10#${item#*:}))"; done
+    echo '  </array>'
+  fi
+  for item in ${settings[@]+"${settings[@]}"}; do
+    value=${item#*=}
+    key "${item%%=*}"
+    case $value in
+      true | false) printf '  <%s/>\n' "$value" ;;
+      *[!0-9]* | '') string '  ' "$value" ;;
+      *) printf '  <integer>%s</integer>\n' "$value" ;;
+    esac
+  done
+  key StandardOutPath; string '  ' "$log"
+  key StandardErrorPath; string '  ' "$log"
+  printf '</dict>\n</plist>\n'
+}
+
+# plutil can print its error on standard output, so nothing is passed on when it fails.
+read_key() {
+  local value
+  value=$(plutil -extract "$2" raw -o - "$1" 2> /dev/null) || return 1
+  printf '%s\n' "$value"
+}
+
+# ---- Options ------------------------------------------------------------------------------------------
+
+defaults() {
+  domain_kind=gui user='' directory='' log='' health='' keep=no at_load=no every='' wait_for=30 unload_wait=70
+  time_limit=900 adopt=no dry=no
+  environment=() daily=() settings=()
+}
+
+# Control characters are not allowed in XML. A tab and a new line are.
+printable() {
+  local rest=${2//$'\n'/}
+  case ${rest//$'\t'/} in *[[:cntrl:]]*) fail 2 "$1 holds a control character, which a property list cannot" ;; esac
+}
+
+add_environment() {
+  local name=${1%%=*}
+  case $name in '' | [0-9]* | *[!A-Za-z0-9_]*) fail 2 "'$name' is not the name of an environment variable" ;; esac
+  case $1 in
+    *=*) environment+=("$1") ;;
+    *)
+      [ -n "${!name+set}" ] || fail 2 "--env $name: there is no such variable in your environment"
+      environment+=("$name=${!name}")
+      ;;
+  esac
+  printable "--env $name" "${1#*=}"
+}
+
+add_time() {
+  [[ $1 =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]] || fail 2 "--daily-at needs a time such as 03:15, not '$1'"
+  daily+=("$1")
+}
+
+add_setting() {
+  case ${1%%=*} in
+    Label | Program | ProgramArguments | UserName | EnvironmentVariables | WorkingDirectory | KeepAlive | RunAtLoad | \
+      StartInterval | StartCalendarInterval | StandardOutPath | StandardErrorPath | LimitLoadToSessionType)
+      fail 2 "--set ${1%%=*}: there is an option for that"
+      ;;
+    '' | *[!A-Za-z]*) fail 2 "--set needs KEY=value, not '$1'" ;;
+  esac
+  case $1 in *=*) ;; *) fail 2 "--set needs KEY=value, not '$1'" ;; esac
+  printable "--set ${1%%=*}" "${1#*=}"
+  settings+=("$1")
+}
+
+absolute() { case $1 in /*) printf '%s' "$1" ;; *) printf '%s' "$PWD/$1" ;; esac; }
+
+# Reads the options that $allowed names, then the label unless the action takes none, then the command after --.
+parse() {
+  local allowed=" $1 " takes_label=$2 takes_command=$3; shift 3
+  defaults
+  label='' command=()
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --) break ;;
+      -*) case $allowed in *" $1 "*) ;; *) fail 2 "$action has no option $1" ;; esac ;;
+      *) break ;;
+    esac
+    case $1 in
+      --at-load) at_load=yes; shift; continue ;;
+      --keep-alive) keep=always at_load=yes; shift; continue ;;
+      --restart-on-failure) keep=failure at_load=yes; shift; continue ;;
+      --adopt-existing) adopt=yes; shift; continue ;;
+      --dry-run) dry=yes; shift; continue ;;
+    esac
+    [ $# -ge 2 ] || fail 2 "$1 needs a value"
+    case $1 in
+      --domain)
+        case $2 in gui | user | system) domain_kind=$2 ;; *) fail 2 "--domain is gui, user or system, not '$2'" ;; esac
+        ;;
+      --user) user=$2 ;;
+      --repeat-every) whole "$1" "$2"; every=$((10#$2)); [ "$every" -gt 0 ] || fail 2 '--repeat-every needs at least 1 second' ;;
+      --daily-at) add_time "$2" ;;
+      --env) add_environment "$2" ;;
+      --directory) [ -d "$2" ] || fail 2 "--directory: there is no folder $2"; directory=$(cd "$2" && pwd) ;;
+      --set) add_setting "$2" ;;
+      --log) log=$(absolute "$2") ;;
+      --health) health=$2 ;;
+      --wait) whole "$1" "$2"; wait_for=$((10#$2)) ;;
+      --unload-wait) whole "$1" "$2"; unload_wait=$((10#$2)) ;;
+      --time-limit) whole "$1" "$2"; time_limit=$((10#$2)) ;;
+      -n) whole "$1" "$2"; lines=$2 ;;
+    esac
+    shift 2
+  done
+  if [ "$takes_label" = yes ]; then
+    [ $# -gt 0 ] && [ "$1" != -- ] || fail 2 "$action needs the label of a job"
+    case $1 in
+      .* | *[!A-Za-z0-9._-]*) fail 2 "'$1' is not a label: use letters, digits, dot, dash and underscore" ;;
+    esac
+    label=$1; shift
+  fi
+  if [ "$takes_command" = yes ]; then
+    [ "${1:-}" = -- ] || fail 2 'put -- before the command'
+    shift
+    [ $# -gt 0 ] || fail 2 'there is no command after --'
+    command=("$@")
+  elif [ $# -gt 0 ]; then
+    fail 2 "'$1' is not expected here"
+  fi
+}
+
+# launchd does not search your PATH, so the program is stored with its full path.
+resolve_command() {
+  local program=${command[0]} item
+  case $program in
+    /*) ;;
+    */*) program=$PWD/$program ;;
+    *) program=$(type -P "$program") || fail 1 "there is no program named ${command[0]}" ;;
+  esac
+  [ -f "$program" ] && [ -x "$program" ] || fail 1 "$program is not a program that can be run"
+  command[0]=$program
+  for item in "${command[@]}"; do printable 'the command' "$item"; done
+}
+
+# ---- Where a job lives --------------------------------------------------------------------------------
+
+me=$(id -u)
+# Only the tests set these two, to a folder of their own and to a shorter watch.
+system_library=${LAUNCHD_JOB_SYSTEM_LIBRARY:-/Library}
+steady=${LAUNCHD_JOB_STEADY_SECONDS:-3}
+
+on_a_mac() {
+  local tool
+  for tool in launchctl plutil; do type -P "$tool" > /dev/null || fail 1 "there is no $tool here, so this is not a Mac"; done
+}
+
+place() {
+  if [ "$domain_kind" = system ]; then
+    [ "$me" -eq 0 ] || fail 1 'the system domain needs sudo'
+    domain=system folder=$system_library/LaunchDaemons logs=$system_library/Logs
+  else
+    [ "$me" -ne 0 ] || fail 1 "run this as the account the job is for, without sudo, or use --domain system"
+    domain=$domain_kind/$me folder=$HOME/Library/LaunchAgents logs=$HOME/Library/Logs
+  fi
+}
+
+# Sets plist and domain for an installed job.
+locate() {
+  plist=$HOME/Library/LaunchAgents/$label.plist
+  if [ "$me" -ne 0 ] && [ -f "$plist" ]; then
+    domain=gui/$me
+    if [ "$(read_key "$plist" LimitLoadToSessionType)" = Background ] || { ! loaded "$domain/$label" && loaded "user/$me/$label"; }; then
+      domain=user/$me
+    fi
+  else
+    plist=$system_library/LaunchDaemons/$label.plist domain=system
+    [ -f "$plist" ] || fail 3 "there is no job $label"
+  fi
+}
+
+may_change() { [ "$domain" != system ] || [ "$me" -eq 0 ] || fail 1 "$label is a system job, so this needs sudo"; }
+
+# The account has one job with this label, whichever of its two domains it is in.
+targets() {
+  if [ "$domain" = system ]; then echo "system/$label"; else printf '%s\n' "gui/$me/$label" "user/$me/$label"; fi
+}
+
+unload_everywhere() {
+  local target
+  for target in $(targets); do unload "$target" || return 1; done
+}
+
+# ---- Ownership ----------------------------------------------------------------------------------------
+
+same_command() {
+  local count i
+  count=$(read_key "$plist" ProgramArguments) || return 1
+  [ "$count" = "${#command[@]}" ] || return 1
+  for ((i = 0; i < count; i++)); do
+    [ "$(read_key "$plist" "ProgramArguments.$i")" = "${command[$i]}" ] || return 1
+  done
+  # Program, when it is there, is what really runs.
+  i=$(read_key "$plist" Program) || return 0
+  [ "$i" = "${command[0]}" ]
+}
+
+refuse() { fail 1 "$label $1. It was left unchanged."; }
+
+# A label that is taken is replaced only when it is yours: your file, this label, the same account and command.
+assert_owned() {
+  local target path
+  if [ -e "$plist" ]; then
+    [ -O "$plist" ] || refuse "belongs to another account ($plist)"
+    [ "$(read_key "$plist" Label)" = "$label" ] || refuse "has a property list that does not hold that label ($plist)"
+    if [ "$domain" = system ] && [ "$(read_key "$plist" UserName || echo root)" != "$user" ]; then
+      refuse "runs as another account. Remove it first to change that"
+    fi
+    [ "$adopt" = yes ] || same_command || refuse 'runs another command. To replace it, give --adopt-existing'
+  fi
+  for target in $(targets); do
+    look "$target" || continue
+    path=$(field path)
+    if [ -n "$path" ] && [ "$path" != "$plist" ] && ! [ "$path" -ef "$plist" ]; then
+      [ "$adopt" = yes ] || refuse "is loaded from $path. To replace it, give --adopt-existing"
+      note "the old definition stays at $path"
+    fi
+  done
+}
+
+# ---- Coming up ----------------------------------------------------------------------------------------
+
+log_size() { if [ -f "$log" ]; then wc -c < "$log" | tr -d ' '; else echo 0; fi; }
+log_since() { [ ! -f "$log" ] || tail -c +"$(($1 + 1))" "$log"; }
+
+not_up() {
+  note "$label did not come up: $1"
+  if [ "$(log_size)" -gt "$before" ]; then
+    note "its log since then ($log):"
+    log_since "$before" | tail -n 40 >&2
+  else
+    note "it wrote nothing to its log ($log)"
+  fi
+  exit 1
+}
+
+# Watches a job that was just loaded. A job that waits for its time is up when it is loaded. One that starts at
+# load has to end with 0 or be the same process for 3 seconds. For one that has to stay, ending is not enough.
+came_up() {
+  local target=$1 starts=$2 stays=$3 deadline=$((SECONDS + wait_for)) same='' since=0
+  while :; do
+    look "$target" || not_up 'launchd no longer has it'
+    [ -n "$state" ] || not_up 'launchctl print does not give a state, so nobody can say'
+    if [ "$starts" = no ]; then return 0; fi
+    if [ "$exited" = 78 ]; then not_up 'exit 78, which launchd gives when it cannot open the program, folder or log'; fi
+    [ "${exited:-0}" -eq 0 ] || not_up "it ended with $ended"
+    if [ -n "$pid" ]; then
+      [ "$pid" = "$same" ] || { same=$pid since=$SECONDS; }
+      if [ $((SECONDS - since)) -ge "$steady" ] && healthy; then return 0; fi
+    elif [ -n "$exited" ] && [ "$stays" = no ] && healthy; then
+      return 0
+    fi
+    [ "$SECONDS" -lt "$deadline" ] || not_up "$(why_waiting)"
+    sleep 0.5
+  done
+}
+
+healthy() { [ -z "$health" ] || curl -fsS --max-time 2 -o /dev/null "$health" 2> /dev/null; }
+
+why_waiting() {
+  if [ -n "$health" ] && [ -n "$pid" ]; then echo "$health did not answer within $wait_for seconds"
+  elif [ -n "$exited" ]; then echo 'it keeps ending'
+  else echo "it was not running after $wait_for seconds (state: $state)"; fi
+}
+
+describe() {
+  local text=$state
+  [ -z "$pid" ] || text="$text, pid $pid"
+  [ -z "$exited" ] || text="$text, last $ended"
+  printf '%s: %s (%s)\n' "$label" "$text" "$domain"
+}
+
+# ---- Actions ------------------------------------------------------------------------------------------
+
+desktop_is_there() { [ "${domain%%/*}" != gui ] || launchctl print "$domain" > /dev/null 2>&1; }
+nobody='nobody is signed in at the desktop of this Mac'
+
+# When the new job cannot be loaded, the old one is put back.
+staged='' old='' taken_out=no
+undo() {
+  [ -z "$staged" ] || rm -f "$staged"
+  if [ "$taken_out" = yes ]; then
+    if [ -n "$old" ]; then mv -f "$old" "$plist"; old=''; else rm -f "$plist"; fi
+    if [ -f "$plist" ] && load "$old_domain" "$plist"; then note "the old $label is loaded again"; fi
+  fi
+  [ -z "$old" ] || rm -f "$old"
+}
+
+install() {
+  parse '--domain --user --at-load --keep-alive --restart-on-failure --repeat-every --daily-at --env --directory --set --log --health --wait --adopt-existing --dry-run --unload-wait' \
+    yes yes "$@"
+  [ "$at_load" = yes ] || [ -n "$every" ] || [ "${#daily[@]}" -gt 0 ] ||
+    fail 2 'say when it runs: --at-load, --keep-alive, --restart-on-failure, --repeat-every or --daily-at'
+  [ -z "$health" ] || [ "$at_load" = yes ] || fail 2 '--health needs a job that starts now: add --at-load'
+  if [ "$domain_kind" = system ]; then
+    [ -n "$user" ] || fail 2 'a system job needs --user, the account it runs as'
+    id -u "$user" > /dev/null 2>&1 || fail 1 "there is no account $user"
+  elif [ -n "$user" ]; then
+    fail 2 '--user goes with --domain system'
+  fi
+  resolve_command
+  if [ "$dry" = yes ]; then
+    log=${log:-$HOME/Library/Logs/$label.log}
+    render
+    return
+  fi
+  on_a_mac
+  place
+  plist=$folder/$label.plist log=${log:-$logs/$label.log}
+  assert_owned
+
+  mkdir -p "$folder" "${log%/*}" || exit 1
+  # launchd opens the log as the job's account, so it has to be there and be writable for that account.
+  if [ ! -e "$log" ]; then
+    ( umask 077; : >> "$log" ) || exit 1
+    if [ "$domain" = system ]; then chown "$user" "$log" || exit 1; fi
+  fi
+  trap undo EXIT
+  staged=$(mktemp "$folder/.$label.XXXXXX") || exit 1
+  render > "$staged" || exit 1
+  plutil -lint "$staged" > /dev/null || fail 1 "plutil refuses the property list for $label"
+  if [ "$domain" = system ]; then { chown 0:0 "$staged" && chmod 644 "$staged"; } || exit 1; fi
+
+  if ! desktop_is_there; then
+    unload_everywhere || exit 1
+    mv -f "$staged" "$plist" || exit 1
+    fail 4 "$plist is written, and the job loads at the next sign-in, because $nobody"
+  fi
+
+  # From here until a job is loaded again, an interrupt has to wait: there would be no job at all.
+  trap '' INT TERM HUP
+  replaced=no
+  old_domain=$domain
+  if [ -f "$plist" ]; then
+    old=$(mktemp "$folder/.$label.XXXXXX") && cp -p "$plist" "$old" || exit 1
+    replaced=yes
+    ! loaded "user/$me/$label" || old_domain=user/$me
+    ! loaded "gui/$me/$label" || old_domain=gui/$me
+  fi
+  taken_out=yes
+  unload_everywhere || { taken_out=no; exit 1; }
+  before=$(log_size)
+  mv -f "$staged" "$plist" || exit 1
+  load "$domain" "$plist" || exit 1
+  taken_out=no
+  trap - INT TERM HUP
+  starts_and_stays
+  came_up "$domain/$label" "$starts" "$stays"
+  if [ "$replaced" = yes ]; then echo "$label: updated"; else echo "$label: created"; fi
+  describe
+}
+
+starts_and_stays() {
+  starts=no stays=no
+  [ "$(read_key "$plist" RunAtLoad)" != true ] || starts=yes
+  # KeepAlive is true, false or a dictionary of conditions.
+  case $(read_key "$plist" KeepAlive) in
+    '' | false) ;;
+    true) starts=yes stays=yes ;;
+    *) starts=yes ;;
+  esac
+}
+
+installed() {
+  on_a_mac
+  locate
+  log=$(read_key "$plist" StandardOutPath) || log=$(read_key "$plist" StandardErrorPath) || log=''
+}
+
+restart() {
+  parse '--health --wait --unload-wait' yes no "$@"
+  installed
+  may_change
+  desktop_is_there || fail 4 "$nobody, so $label cannot be loaded"
+  plutil -lint "$plist" > /dev/null || fail 1 "plutil refuses $plist"
+  starts_and_stays
+  [ -z "$health" ] || [ "$starts" = yes ] || fail 2 "--health: $label does not start when it is loaded"
+  trap '' INT TERM HUP # as in install: a lost connection here would leave no job
+  unload_everywhere || exit 1
+  before=$(log_size)
+  load "$domain" "$plist" || exit 1
+  trap - INT TERM HUP
+  came_up "$domain/$label" "$starts" "$stays"
+  describe
+}
+
+stop() {
+  parse '--unload-wait' yes no "$@"
+  installed
+  may_change
+  unload_everywhere || exit 1
+  echo "$label: stopped"
+}
+
+show_status() {
+  parse '' yes no "$@"
+  installed
+  look "$domain/$label" || { echo "$label: installed, not loaded"; exit 4; }
+  describe
+  [ "${exited:-0}" -eq 0 ]
+}
+
+show_log() {
+  lines=40
+  parse '-n' yes no "$@"
+  installed
+  [ -n "$log" ] || fail 1 "$label has no log"
+  [ -f "$log" ] || fail 1 "$label has written nothing yet ($log)"
+  tail -n "$lines" "$log"
+}
+
+run() {
+  local target first deadline seen=no before code
+  parse '--time-limit' yes no "$@"
+  installed
+  may_change
+  target=$domain/$label
+  look "$target" || fail 4 "$label is installed, but not loaded. To load it: launchd-job restart $label"
+  [ -z "$pid" ] || fail 1 "$label is already running, pid $pid"
+  first=${runs:-0} before=$(log_size) deadline=$((SECONDS + time_limit))
+  launchctl kickstart "$target" > /dev/null || fail 1 "launchd did not start $label"
+  while :; do
+    look "$target" || fail 125 "$label was taken out while it ran"
+    if [ -n "$pid" ]; then seen=yes
+    elif [ "$seen" = yes ] || [ "${runs:-0}" -gt "$first" ]; then break; fi
+    [ "$SECONDS" -lt "$deadline" ] || fail 124 "$label is still running after $time_limit seconds, and goes on"
+    sleep 0.5
+  done
+  log_since "$before"
+  code=${exited:-125}
+  [ -n "$exited" ] || note "launchctl does not say how $label ended"
+  exit "$code"
+}
+
+# Prints what the log has gained since the last call.
+follow() {
+  local size
+  size=$(log_size)
+  [ "$size" -gt "$shown" ] || return 0
+  log_since "$shown" | head -c "$((size - shown))"
+  shown=$size
+}
+
+clean_once() {
+  [ -z "$watcher" ] || kill "$watcher" 2> /dev/null
+  unload "$domain/$label"
+  rm -rf "$work"
+}
+
+# Ends with the status of the command. It runs beside the shell that cleans up, so that an interrupt finds that
+# shell doing nothing but waiting: Bash 5.2 can lose a trap that arrives in the middle of a command substitution.
+watch_once() {
+  local deadline=$((SECONDS + time_limit)) idle=0 seen=no shown=0
+  while [ ! -s "$work/status" ]; do
+    follow
+    if ! look "$domain/$label"; then idle=9
+    elif [ -n "$pid" ]; then seen=yes idle=0
+    elif [ "$seen" = yes ] || [ "${runs:-0}" -gt 0 ]; then idle=$((idle + 1)); fi
+    [ "$idle" -lt 4 ] || [ -s "$work/status" ] || fail 125 'the command ended without leaving a status'
+    [ "$SECONDS" -lt "$deadline" ] || fail 124 "the command did not finish within $time_limit seconds and was stopped"
+    sleep 0.5
+  done
+  follow
+  exit "$(cat "$work/status")"
+}
+
+once() {
+  parse '--domain --user --env --directory --set --time-limit --unload-wait' no yes "$@"
+  [ "$domain_kind" != system ] || [ -n "$user" ] || fail 2 'the system domain needs --user, the account it runs as'
+  on_a_mac
+  place
+  resolve_command
+  desktop_is_there || fail 4 "$nobody, so nothing can run there"
+  directory=${directory:-$PWD} at_load=yes
+  umask 077 # the property list holds the environment, and launchd refuses one that others can write to
+  case " ${environment[*]+${environment[*]}}" in *' PATH='*) ;; *) environment+=("PATH=$PATH") ;; esac
+  work=$(mktemp -d "${TMPDIR:-/tmp}/launchd-job.XXXXXX") || exit 1
+  label=launchd-job.once.${work##*.} log=$work/log watcher=''
+  trap clean_once EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  # The status goes through a file, because the output of launchctl print is not made for programs to read.
+  # shellcheck disable=SC2016
+  command=(/bin/sh -c 'status=$1; shift; "$@"; echo $? > "$status.new"; mv "$status.new" "$status"' sh "$work/status" "${command[@]}")
+  { : > "$log" && render > "$work/$label.plist"; } || exit 1
+  if [ "$domain" = system ]; then
+    { chown -R "$user" "$work" && chown 0:0 "$work/$label.plist"; } || exit 1
+  fi
+  plutil -lint "$work/$label.plist" > /dev/null || fail 1 'plutil refuses the property list'
+  load "$domain" "$work/$label.plist" || exit 1
+  watch_once &
+  watcher=$!
+  wait "$watcher"
+  exit $?
+}
+
+remove() {
+  parse '--adopt-existing --unload-wait' yes no "$@"
+  installed
+  may_change
+  [ -O "$plist" ] || refuse "belongs to another account ($plist)"
+  [ "$adopt" = yes ] || grep -q '<!-- Written by launchd-job -->' "$plist" ||
+    refuse 'was not installed by launchd-job. To remove it, give --adopt-existing'
+  unload_everywhere || exit 1
+  rm -f "$plist" || exit 1
+  echo "$label: removed${log:+ (its log stays at $log)}"
+}
+
+action=${1:-}
+[ $# -eq 0 ] || shift
+case $action in
+  install) install "$@" ;;
+  restart) restart "$@" ;;
+  stop) stop "$@" ;;
+  status) show_status "$@" ;;
+  log) show_log "$@" ;;
+  run) run "$@" ;;
+  once) once "$@" ;;
+  remove) remove "$@" ;;
+  -h | --help) usage ;;
+  --version) echo 'launchd-job 1.0.0' ;;
+  '') usage >&2; exit 2 ;;
+  *) fail 2 "unknown action $action" ;;
+esac
