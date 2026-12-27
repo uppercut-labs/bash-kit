@@ -46,6 +46,39 @@ is 'the limit is reported' 'remote-run: ended after 1 seconds' "$err"
 is 'the limit is kept' yes "$([ $((SECONDS - started)) -lt 12 ] && echo yes)"
 is 'its background processes end too' gone "$(kill -0 "$(cat "$scratch/child")" 2> /dev/null && echo alive || echo gone)"
 
+# Stands in for a process that became root: the host's own kill refuses the one that the file "root" names, alone or in
+# its group, as the system does. ps shows it as before.
+kill() {
+  local refused target="${!#}" pid sent=1
+  refused=$(cat "$REFUSED" 2> /dev/null)
+  [ "$target" != "$refused" ] || return 1
+  case $target in
+    -*)
+      for pid in $(ps -A -o pid=,pgid= | awk -v group="${target#-}" '$2 == group { print $1 }'); do
+        [ "$pid" = "$refused" ] || { builtin kill "$1" "$2" "$pid" 2> /dev/null && sent=0; }
+      done
+      return "$sent"
+      ;;
+    *) builtin kill "$@" ;;
+  esac
+}
+export REFUSED="$scratch/root" REMOTE_SHELL=bash
+export -f kill
+# The script itself, and something that it waits for. As with ssh, whoever reads the output waits until it is closed.
+for body in 'echo $$ > "$REFUSED"; echo out; exec sleep 25' 'echo out; sh -c "echo \$\$ > \"\$REFUSED\"; exec sleep 25"; true'; do
+  rm -f "$REFUSED"
+  SECONDS=0
+  out=$(rr -t 1 one <<< "$body" 2>&1; echo "exit $?")
+  is 'the limit is kept for a command that became root' yes "$([ $SECONDS -lt 12 ] && echo yes)"
+  is 'and what still runs is named' "out
+remote-run: ended after 1 seconds
+remote-run: could not end process $(cat "$REFUSED"), which still runs
+exit 124" "$out"
+  builtin kill -KILL "$(cat "$REFUSED")"
+done
+unset -f kill
+unset REFUSED REMOTE_SHELL
+
 run rr -t 60 one <<< 'exit 124'
 is 'a script may use 124 itself' '124:' "$status:$err"
 

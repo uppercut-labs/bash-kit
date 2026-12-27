@@ -30,7 +30,8 @@ mask=$(umask)
 umask 077
 limit=$1 bytes=$2 directory=$3; shift 3
 work=$(mktemp -d "${TMPDIR:-/tmp}/remote-run.XXXXXX") || exit 125
-trap "rm -f \"\$work/script\" \"\$work/late\"; rmdir \"\$work\"" EXIT
+trap "rm -f \"\$work\"/*; rmdir \"\$work\"" EXIT
+mkfifo "$work/out" "$work/err" || exit 125
 head -c "$bytes" > "$work/script"
 if [ "$(wc -c < "$work/script")" -ne "$bytes" ]; then
   echo "remote-run: only part of the script arrived, so it was not run" >&2
@@ -43,8 +44,19 @@ if [ -n "$directory" ]; then cd "$directory" || exit 125; fi
 exec 4<&0 5>&2 < /dev/null 2> /dev/null
 umask "$mask"
 set -m
-"$BASH" "$work/script" "$@" 2>&5 4<&- 5>&- &
+# The script writes to pipes of its own. What it started may refuse to end, and would otherwise hold the connection open.
+cat "$work/out" 4<&- 5>&- &
+relays=$!
+cat "$work/err" >&5 4<&- 5>&- &
+relays="$relays $!"
+"$BASH" "$work/script" "$@" > "$work/out" 2> "$work/err" 4<&- 5>&- &
 script=$!
+# What still runs of the script. kill -0 cannot tell: it also fails for a process of another user, as after sudo.
+left() {
+  ps -A -o pid=,pgid=,stat= | while read -r pid group state; do
+    case $group,$state in "$script,"[!Z]*) printf "%s " "$pid" ;; esac
+  done
+}
 stop() {
   kill -s TERM -- "-$script"
   for try in 1 2 3 4 5 6 7 8 9 10; do
@@ -53,22 +65,38 @@ stop() {
   done
   kill -s KILL -- "-$script"
 }
+# Ends the script for a watcher. When that fails, the main process stops waiting for it.
+give_up() {
+  stop
+  [ -z "$(left)" ] || kill -s USR1 $$
+}
 # Every way out ends the script and both watchers, and deletes the files.
 end() {
   [ -z "$timer" ] || kill -s KILL -- "-$timer"
   stop
   [ -z "$client" ] || kill -s KILL -- "-$client"
-  rm -f "$work/script" "$work/late"
+  # The last of the output is still on its way.
+  for try in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 $relays || break
+    sleep 0.1
+  done
+  rest=$(left)
+  if [ -n "$rest" ]; then
+    echo "remote-run: could not end process ${rest% }, which still runs" >&5
+    kill -s KILL $relays
+  fi
+  rm -f "$work"/*
   rmdir "$work"
 }
 client= timer=
 trap end EXIT
 trap "exit 129" HUP
 trap "exit 143" TERM
-(cat <&4; stop) > /dev/null 5>&- &
+trap : USR1
+(cat <&4; give_up) > /dev/null 5>&- &
 client=$!
 if [ "$limit" -gt 0 ]; then
-  (sleep "$limit"; : > "$work/late"; stop) > /dev/null 4<&- 5>&- &
+  (sleep "$limit"; : > "$work/late"; give_up) > /dev/null 4<&- 5>&- &
   timer=$!
 fi
 wait "$script"
@@ -87,7 +115,7 @@ limit=600 directory='' hosts=() arguments=() options=(-o ConnectTimeout=15 -o Se
 while [ $# -gt 0 ]; do
   case $1 in
     -h | --help) usage; exit 0 ;;
-    --version) echo 'remote-run 1.0.0'; exit 0 ;;
+    --version) echo 'remote-run 1.0.1'; exit 0 ;;
     -t) [ $# -gt 1 ] || fail_usage '-t needs seconds'; limit=$2; shift 2 ;;
     -C) [ $# -gt 1 ] || fail_usage '-C needs a directory'; directory=$2; shift 2 ;;
     # ssh keeps the first value it is given for an option, so the caller's go in front.
