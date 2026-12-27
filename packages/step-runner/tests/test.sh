@@ -177,6 +177,46 @@ END
 
 gone() { ! kill -0 "$1" 2>/dev/null; }
 
+# Stands in for a process that became root: the runner's own kill refuses the one that the file "root" names, alone or in
+# its group, as the system does. ps shows it as before.
+refuse_signals() {
+  # shellcheck disable=SC2329  # the script calls it
+  kill() {
+    local refused target="${!#}" pid sent=1
+    refused="$(cat "$REFUSED" 2>/dev/null)"
+    [[ "$target" != "$refused" ]] || return 1
+    [[ "$target" == -* ]] || { builtin kill "$@"; return; }
+    for pid in $(ps -A -o pid=,pgid= | awk -v group="${target#-}" '$2 == group { print $1 }'); do
+      [[ "$pid" == "$refused" ]] || { builtin kill "$1" "$pid" 2>/dev/null && sent=0; }
+    done
+    return "$sent"
+  }
+  export REFUSED="$TEST_DIR/root"
+  export -f kill
+}
+
+test_a_limit_ends_the_step_of_a_command_that_became_root() {
+  local command
+  ps -A -o pid=,pgid= >/dev/null 2>&1 || skip "needs a ps that takes -A"
+  # The command itself, and something that it waits for.
+  for command in 'echo $$ >root; exec sleep 12' 'sh -c "echo \$\$ >root; exec sleep 12"; true'; do
+    rm -f root
+    refuse_signals
+    checks <<END
+steps_begin --json out.json
+step "as root" --limit 1s -- sh -c '$command'
+step "the next" -- true
+steps_end
+END
+    unset -f kill
+    equal "$code" 1 "the exit code"
+    contains "$(table)" "as root: passed its limit of 1s and could not be stopped: process $(cat root) still runs" "the table"
+    contains "$(table)" "pass     Ns  the next" "the table"
+    if command -v python3 >/dev/null; then python3 -m json.tool out.json >/dev/null || fail "not JSON"; fi
+    kill -KILL "$(cat root)" || fail "it had ended, so this tested nothing"
+  done
+}
+
 test_stopping_the_script_stops_its_steps() {
   local pid
   cat >check.sh <<END
@@ -215,6 +255,25 @@ test_logs_folder_is_reused() {
   checks <<<$'steps_begin --logs logs\nstep "unit tests/fast" -- echo hello\nsteps_end'
   equal "$(cd logs && echo *)" "001-unit-tests-fast.log 001.result notes.txt" "the folder"
   equal "$(cat logs/001-unit-tests-fast.log)" "hello" "the log"
+}
+
+test_an_exit_code_with_a_leading_zero_is_still_checked() {
+  checks <<'END'
+steps_begin
+step "eight" --expect 08 -- sh -c 'exit 8'
+step "not eight" --expect 08 -- true
+steps_end
+END
+  equal "$code/$err" "1/" "the exit code"
+  contains "$(table)" "pass     Ns  eight
+FAIL     Ns  not eight: exit 0, expected 8" "the table"
+}
+
+test_a_run_that_ends_early_leaves_no_older_results() {
+  echo '{"ok": true}' >out.json
+  checks <<<$'steps_begin --json out.json\nexit 0'
+  equal "$code" 1 "the exit code"
+  [[ ! -e out.json ]] || fail "the results of the run before are still there"
 }
 
 test_json() {
