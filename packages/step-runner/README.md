@@ -5,7 +5,7 @@ Runs a project's checks by name from one Bash script. It times each check, keeps
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/step-runner@1.0.0/packages/step-runner/step-runner.sh -o step-runner.sh
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/step-runner@1.0.1/packages/step-runner/step-runner.sh -o step-runner.sh
 ```
 
 Copy it next to your scripts and commit it. The file keeps its `.sh`, because it is sourced and not run. Its second line says which version you have.
@@ -67,7 +67,7 @@ logs: /tmp/steps.P6Kl02
 
 `steps_end` returns 0 when at least one step passed and none failed, and 1 otherwise. Wrong use, such as an unknown option, exits with 2.
 
-The JSON is `{"ok", "passed", "failed", "skipped", "seconds", "logs", "steps": [{"name", "status", "exit", "seconds", "reason"}]}`, with `status` one of `pass`, `fail` and `skip`.
+The JSON file is written by `steps_end`; `steps_begin` removes an older one. It is `{"ok", "passed", "failed", "skipped", "seconds", "logs", "steps": [{"name", "status", "exit", "seconds", "reason"}]}`, with `status` one of `pass`, `fail` and `skip`. `exit` is `null` for a step that was skipped or could not be stopped.
 
 ## Rules it keeps
 
@@ -80,6 +80,7 @@ The JSON is `{"ok", "passed", "failed", "skipped", "seconds", "logs", "steps": [
 
 ## Limits
 
+- A command that becomes root, as with `sudo`, takes no signal from you, so its limit cannot end it. The step then fails at its limit, names the process that still runs, and the run goes on.
 - A process that a step moves to a session of its own is not in the step's group, and is not stopped with it.
 - A step gets no terminal, so it cannot ask a question. Its output shows up when it fails; until then, follow its file in the `--logs` folder.
 - The script's own EXIT trap must be set before `steps_begin`. It still runs, first.

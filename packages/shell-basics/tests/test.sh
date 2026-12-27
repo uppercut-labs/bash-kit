@@ -172,6 +172,17 @@ parent trap" "subshells"
   equal "$(folders_left)" 0 "folders left"
 }
 
+test_a_loop_in_a_pipe_removes_its_folder_inside_parentheses() {
+  mkdir tmp
+  export TMPDIR="$TEST_DIR/tmp"
+  script job.sh <<'END'
+printf 'a\nb\n' | ( while read -r _; do make_temp_dir work; done; ls "$TMPDIR" | wc -l | tr -d ' ' )
+END
+  capture bash job.sh
+  equal "$out" 2 "two folders while it runs"
+  equal "$(folders_left)" 0 "folders left"
+}
+
 test_temp_dir_refuses_a_bad_name() {
   script job.sh <<<'make_temp_dir "x; touch gotcha"'
   capture bash job.sh
@@ -181,12 +192,15 @@ test_temp_dir_refuses_a_bad_name() {
 
 test_env_value() {
   load
-  printf '\xef\xbb\xbfFIRST=1\r\n# KEY2=comment\nexport KEY2="two words # and a hash"\r\n' >keys.env
+  printf '\xef\xbb\xbfFIRST=1\r\n# KEY2=comment\nexport KEY2="two words # and a hash"\r\nLATIN=caf\351\r\n' >keys.env
   cat >>keys.env <<'END'
   S3_KEY = 'a"b'
 URL=https://x.test/?a=b
 XURL=no
-QUOTE="
+QUOTE=5"
+NOTE=one # the live key
+QUOTED="one # two" # the live key
+HASH=#pass
 END
   # shellcheck disable=SC2016
   printf '%s' 'LAST=$(touch gotcha)`x`\n' >>keys.env
@@ -194,10 +208,32 @@ END
   equal "$(env_value keys.env KEY2)" "two words # and a hash" "export and double quotes"
   equal "$(env_value keys.env S3_KEY)" 'a"b' "spaces and single quotes"
   equal "$(env_value keys.env URL)" "https://x.test/?a=b" "an = in the value"
-  equal "$(env_value keys.env QUOTE)" '"' "one quote"
+  equal "$(env_value keys.env QUOTE)" '5"' "a quote inside"
+  equal "$(env_value keys.env NOTE)" one "a note"
+  equal "$(env_value keys.env QUOTED)" "one # two" "a note after quotes"
+  equal "$(env_value keys.env HASH)" "#pass" "a # first"
+  equal "$(env_value keys.env LATIN)" "$(printf 'caf\351')" "a value that is not UTF-8"
   # shellcheck disable=SC2016
   equal "$(env_value keys.env LAST)" '$(touch gotcha)`x`\n' "a last line without a line end"
   [[ ! -e gotcha ]] || fail "a value was run"
+}
+
+test_env_value_never_gives_part_of_a_value() {
+  local key
+  load
+  cat >keys.env <<'END'
+PEM="-----BEGIN
+secret
+-----END"
+JSON="{\"secret\":1}"
+BLANK="  "
+END
+  for key in PEM JSON; do
+    capture env_value keys.env "$key"
+    equal "$code/$out/$err" "1//env_value: the quotes of $key in keys.env do not close at the end of its line" "$key"
+  done
+  capture env_value keys.env BLANK
+  equal "$code/$out/$err" "1//env_value: BLANK is empty in keys.env" "quoted spaces"
 }
 
 test_env_value_says_what_is_wrong_and_never_the_value() {
@@ -215,6 +251,19 @@ test_env_value_says_what_is_wrong_and_never_the_value() {
   equal "$code/$out" "0/new-secret" "a repeated key"
   contains "$err" "sets TWICE 2 times" "the warning"
   lacks "$err" "secret" "the warning"
+}
+
+test_a_file_with_an_equals_sign_in_its_name() {
+  load
+  echo before >'a=b'
+  marked_block 'a=b' tool <<<new || fail "adding failed"
+  equal "$(cat 'a=b')" "before
+# >>> tool >>>
+new
+# <<< tool <<<" "the file"
+  printf '#!/bin/sh\n# The header.\n' >'c=d'
+  capture usage_from_header 'c=d'
+  equal "$code/$out" "0/The header." "the help"
 }
 
 test_marked_block_adds_replaces_and_removes() {

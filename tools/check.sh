@@ -11,7 +11,7 @@ for package in packages/*/; do
 done
 shellcheck "${scripts[@]}" || status=1
 jobs=()
-[ $# -gt 0 ] || set -- packages/*/tests/test.sh
+[ $# -gt 0 ] || set -- packages/*/tests/test.sh tools/tests/test.sh
 for shell in ${BASHES:-bash}; do
   for test in "$@"; do
     { "$shell" "$test" 2>&1 | sed "s|^|$(basename "${test%/tests/*}"): |"; exit "${PIPESTATUS[0]}"; } &

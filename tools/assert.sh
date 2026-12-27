@@ -1,6 +1,6 @@
 # shellcheck shell=bash
 # Sourced by the tests. run captures a command's status, out and err; is and has check them.
-scratch=$(mktemp -d "${TMPDIR:-/tmp}/bash-kit-test.XXXXXX")
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/bash-kit-test.XXXXXX") || exit 1
 trap 'rm -rf "$scratch"' EXIT
 failures=0 checks=0
 run() { "$@" > "$scratch/out" 2> "$scratch/err"; status=$?; out=$(cat "$scratch/out"); err=$(cat "$scratch/err"); }

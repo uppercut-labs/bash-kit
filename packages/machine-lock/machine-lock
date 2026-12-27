@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# machine-lock 1.0.0: lets one job at a time, or N, use something on a computer that several jobs share.
+# machine-lock 1.0.1: lets one job at a time, or N, use something on a computer that several jobs share.
 #
 #   machine-lock run NAME [options] -- COMMAND [ARGUMENT...]    waits for a turn, runs COMMAND, gives the turn back
 #   machine-lock acquire NAME --for PID [options]               waits for a turn and holds it until PID ends
@@ -23,7 +23,7 @@
 # Needs flock or perl; macOS has perl. Runs on bash 3.2, which macOS ships, and later, on macOS and Linux.
 set -uo pipefail
 
-ml_version=1.0.0
+ml_version=1.0.1
 ml_ticket="" # this caller's place in the queue
 
 die() {
@@ -84,6 +84,31 @@ parent_of() {
   fi
 }
 
+# is_alive PID: whether the process runs. kill -0 alone cannot tell: it fails for a process of another user, such as one
+# that sudo started, just as it does for one that has ended.
+is_alive() { kill -0 "$1" 2>/dev/null || [[ -n "$(start_of "$1")" ]]; }
+
+# refusing_in GROUP: the processes of a process group that take no signal from us, because they are another user's.
+refusing_in() {
+  local file line fields pid
+  if [[ -r /proc/self/stat ]]; then
+    for file in /proc/[0-9]*/stat; do
+      { read -r line <"$file"; } 2>/dev/null || continue
+      read -r -a fields <<<"${line##*) }"
+      [[ "${fields[2]}" != "$1" ]] || echo "${line%% *}"
+    done
+  else
+    ps -A -o pid=,pgid= 2>/dev/null | awk -v group="$1" '$2 == group { print $1 }'
+  fi | while read -r pid; do
+    kill -0 "$pid" 2>/dev/null || [[ -z "$(start_of "$pid")" ]] || echo "$pid"
+  done
+}
+
+# wait_for_refusing GROUP: until the last of them has ended. The turn is held for as long.
+wait_for_refusing() {
+  while [[ -n "$(refusing_in "$1")" ]]; do sleep 1 9<&-; done
+}
+
 # try_lock FD: takes the lock on an open file if it is free. It belongs to the open file, so it lasts until every process
 # that has the file open under this number has closed it or is gone. That is why nothing that is started while a turn is
 # held may inherit it: each such command ends in `8>&- 9>&-`.
@@ -123,7 +148,7 @@ read_card() {
     read -r ml_what
     read -r ml_keeper
   } 2>/dev/null <"$1"
-  [[ "$ml_pid" =~ ^[0-9]+$ ]] && kill -0 "$ml_pid" 2>/dev/null && [[ "$(start_of "$ml_pid")" == "$ml_start" ]]
+  [[ "$ml_pid" =~ ^[0-9]+$ && -n "$ml_start" && "$(start_of "$ml_pid")" == "$ml_start" ]]
 }
 
 # has_turn PID: whether PID, or a process it descends from, holds NAME already. That process then stays the holder.
@@ -185,7 +210,7 @@ wait_for_turn() {
       # Every look asks whether the caller is there; every tenth, whether it is still the same process.
       if ((looks % 10 == 0)); then
         if read_card "$file"; then ahead=$((ahead + 1)); else rm -f -- "$file"; fi
-      elif { read -r ml_pid <"$file"; } 2>/dev/null && kill -0 "$ml_pid" 2>/dev/null; then
+      elif { read -r ml_pid <"$file"; } 2>/dev/null && is_alive "$ml_pid"; then
         ahead=$((ahead + 1))
       fi
     done
@@ -218,8 +243,20 @@ keep_gap() {
   exec 8<&-
 }
 
+# pass_on SIGNAL CODE: gives the command a signal that `run` got, or ends with CODE when there is no command yet.
+pass_on() {
+  local refusing
+  [[ -n "$ml_child" ]] || exit "$2"
+  ml_passed=yes
+  kill "-$1" -- "-$ml_child" 2>/dev/null
+  refusing="$(refusing_in "$ml_child" | tr '\n' ' ')"
+  [[ -z "$refusing" ]] ||
+    echo "machine-lock: process ${refusing% } is another user's and takes no signal; the turn stays taken until it ends" >&2
+}
+
 run() {
-  local child="" code
+  local code
+  ml_child="" ml_passed=""
   if has_turn $$; then exec "$@"; fi
   wait_for_turn $$ "$*"
   write_card "$ml_home_dir/$ml_name.$ml_slot.holder" $$ "$(start_of $$)" "$(date +%s)" "$ml_my_owner" "$*" $$
@@ -229,18 +266,20 @@ run() {
   # in the background that tries to is paused, and would keep the turn for good.
   [[ ! -t 0 ]] || exec </dev/null
   # A signal goes on to the command, and the turn stays taken until the command has really ended.
-  trap '[[ -n "$child" ]] || exit 129; kill -HUP -- "-$child" 2>/dev/null' HUP
-  trap '[[ -n "$child" ]] || exit 130; kill -INT -- "-$child" 2>/dev/null' INT
-  trap '[[ -n "$child" ]] || exit 143; kill -TERM -- "-$child" 2>/dev/null' TERM
+  trap 'pass_on HUP 129' HUP
+  trap 'pass_on INT 130' INT
+  trap 'pass_on TERM 143' TERM
   set -m
   (exec "$@") 9<&- &
-  child=$!
+  ml_child=$!
   set +m
   while :; do
     code=0
-    wait "$child" 2>/dev/null || code=$?
-    kill -0 "$child" 2>/dev/null || break
+    wait "$ml_child" 2>/dev/null || code=$?
+    is_alive "$ml_child" || break
   done
+  # A signal may have ended the command and not what it had started as another user.
+  [[ -z "$ml_passed" ]] || wait_for_refusing "$ml_child"
   exit "$code"
 }
 
@@ -255,7 +294,7 @@ acquire() {
   set -m
   (
     looks=0
-    while kill -0 "$ml_for" 2>/dev/null; do
+    while is_alive "$ml_for"; do
       looks=$((looks + 1))
       ((looks % 10 != 0)) || [[ "$(start_of "$ml_for")" == "$start" ]] || break
       sleep 1 9<&-

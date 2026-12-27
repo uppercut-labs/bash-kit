@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# step-runner.sh 1.0.0: runs a project's checks by name and ends with one table and one exit code.
+# step-runner.sh 1.0.1: runs a project's checks by name and ends with one table and one exit code.
 #
 # Copy this file next to your check script and source it:
 #
@@ -55,6 +55,8 @@ steps_begin() {
     logs="${TMPDIR:-/tmp}"
     STEPS_DIR="$(mktemp -d "${logs%/}/steps.XXXXXX")" || steps__misuse "cannot make a folder in $logs"
   fi
+  # A run that ends early writes no results, and those of the run before must not stand in for them.
+  [[ -z "$STEPS_JSON" ]] || rm -f -- "$STEPS_JSON"
   own_trap="$(trap -p EXIT)"
   if [[ -n "$own_trap" ]]; then
     # `trap -p` prints a command that sets the trap again; its third word is what the script asked for.
@@ -165,7 +167,9 @@ steps__start() {
       --output) steps__output="$2" ;;
       --expect)
         [[ "$2" =~ ^([0-9]+|fail)$ ]] || steps__misuse "$steps__name: --expect takes a number or fail, not $2"
+        # Without the 10# a leading zero would make an octal number of it, and 08 none at all.
         steps__expect="$2"
+        [[ "$2" == fail ]] || steps__expect=$((10#$2))
         ;;
       --limit)
         [[ "$2" =~ ^([1-9][0-9]*)([smh])$ ]] ||
@@ -232,24 +236,33 @@ steps__running() {
 
 # Runs the command for steps__start, whose locals it reads, and records how it went.
 steps__run() {
-  local steps__started=$SECONDS steps__code=0 steps__late="" steps__reason="" steps__status=pass
+  local steps__started=$SECONDS steps__code=0 steps__late="" steps__left="" steps__reason="" steps__status=pass
   # Job control gives the command a process group of its own, so that what it started can be stopped with it. It starts
   # as a plain command and not inside a condition, so the script's `set -e` works in a function that is a step.
   set -m
   ("$@") >"$steps__log" 2>&1 </dev/null &
   STEPS_COMMAND=$!
   set +m
-  while ((steps__limit > 0)) && kill -0 "$STEPS_COMMAND" 2>/dev/null; do
+  while ((steps__limit > 0)) && steps__is_alive "$STEPS_COMMAND"; do
     if ((SECONDS - steps__started > steps__limit)); then
       steps__late=1
       steps__stop_command
+      steps__left="$(steps__members "$STEPS_COMMAND")"
+      # What just got a KILL may still be listed for a moment.
+      [[ -z "$steps__left" ]] || { sleep 0.5; steps__left="$(steps__members "$STEPS_COMMAND")"; }
       break
     fi
     sleep 0.1
   done
-  wait "$STEPS_COMMAND" 2>/dev/null || steps__code=$?
+  if [[ " $steps__left " == *" $STEPS_COMMAND "* ]]; then
+    steps__code=-
+  else
+    wait "$STEPS_COMMAND" 2>/dev/null || steps__code=$?
+  fi
   STEPS_COMMAND=""
-  if [[ -n "$steps__late" ]]; then
+  if [[ -n "$steps__left" ]]; then
+    steps__reason="passed its limit of ${steps__limit}s and could not be stopped: process $steps__left still runs"
+  elif [[ -n "$steps__late" ]]; then
     steps__reason="stopped at its limit of ${steps__limit}s"
   elif [[ "$steps__expect" == fail ]]; then
     ((steps__code != 0)) || steps__reason="exit 0, but it should fail"
@@ -263,6 +276,18 @@ steps__run() {
   [[ -z "$steps__reason" ]] || steps__status=FAIL
   steps__finish "$steps__number" "$steps__status" "$steps__code" "$((SECONDS - steps__started))" "$steps__reason" \
     "$steps__log"
+}
+
+# Whether a process runs. kill -0 alone cannot tell: it fails for a process of another user, such as one that sudo
+# started, just as it does for one that has ended.
+steps__is_alive() {
+  kill -0 "$1" 2>/dev/null || case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | Z*) return 1 ;; esac
+}
+
+# The processes of a group that still run, on one line. None where ps cannot list them, as in Git Bash.
+steps__members() {
+  { ps -A -o pid=,pgid=,stat= 2>/dev/null || true; } |
+    awk -v group="$1" '$2 == group && $3 !~ /^Z/ { printf "%s%s", (found++ ? " " : ""), $1 }'
 }
 
 # Ends the running command and its process group: TERM, then KILL for what is left after 5 seconds.

@@ -10,7 +10,7 @@ The hash you pass is the trust decision. Take it from a source you trust, such a
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/download-pinned@1.0.0/packages/download-pinned/download-pinned -o ~/.local/bin/download-pinned
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/download-pinned@1.0.1/packages/download-pinned/download-pinned -o ~/.local/bin/download-pinned
 chmod +x ~/.local/bin/download-pinned
 ```
 

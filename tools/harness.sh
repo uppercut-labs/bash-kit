@@ -78,7 +78,9 @@ run_tests() {
   echo "bash $BASH_VERSION on $(uname -sm)"
   [[ $# -gt 0 ]] || while IFS= read -r name; do set -- "$@" "$name"; done < <(compgen -A function test_)
   for name in "$@"; do
-    TEST_DIR="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/test.XXXXXX")" && pwd -P)" || exit 1
+    # Two steps: `cd ""` stays where it is and succeeds, and this folder is removed afterwards.
+    TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/test.XXXXXX")" || exit 1
+    TEST_DIR="$(cd "$TEST_DIR" && pwd -P)" || exit 1
     export TEST_DIR
     result=0
     (cd "$TEST_DIR" && "$name") 3>"$TEST_DIR/.skip" || result=$?

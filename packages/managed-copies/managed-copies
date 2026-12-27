@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# managed-copies 1.0.0
+# managed-copies 1.0.1
 #
 # Keeps files that a project copies from another repository tied to that repository: which version they came from,
 # whether someone changed them here, and how to bring in a newer version without losing those changes.
@@ -24,7 +24,7 @@
 # Needs bash 3.2 or later and git 2.26 or later. Nothing else has to be installed in the project.
 set -euo pipefail
 
-readonly PROGRAM_VERSION=1.0.0
+readonly PROGRAM_VERSION=1.0.1
 readonly LOCK_NAME=managed-copies.lock
 readonly LOCK_HEADER='# managed-copies lock, format 1'
 readonly FETCHED_FOLDER=.managed-copies
@@ -243,20 +243,22 @@ resolve_version() {
 
 is_tag() { list_refs "$1"; [ -n "$(ref_commit "$refs" "refs/tags/$2")" ]; }
 
-# Sets $newest to the highest release tag that differs from this one only in its number. For a branch or a commit it is empty.
+# Sets $newest to the highest release tag that differs from this one only in its number, and never to a lower one: the
+# source may have deleted the tag of this one. For a branch or a commit it is empty.
 newest_tag() {
-  local prefix number
+  local prefix number current
   newest=
   number=$(printf ' %s\n' "$2" | sed -n 's/^.*[^0-9.]\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
   if [ -z "$number" ]; then return; fi
-  prefix=${2%"$number"}
+  prefix=${2%"$number"} current=$number
   list_refs "$1"
-  number=$(awk -v prefix="refs/tags/$prefix" '
+  number=$(awk -v prefix="refs/tags/$prefix" -v current="$current" '
+    BEGIN { print current }
     index($2, prefix) == 1 {
       number = substr($2, length(prefix) + 1)
       if (number ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) print number
     }' "$refs" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
-  if [ -n "$number" ]; then newest=$prefix$number; fi
+  newest=$prefix$number
 }
 
 fetch_commit() {
@@ -307,14 +309,46 @@ find_file() {
   return 1
 }
 
-# Nothing is read or written through a symbolic link, because it can point out of the project.
-refuse_links() {
+# Whether a file is one that $work/gone lists, under another spelling: on a Mac Foo.h and foo.h are one file.
+is_going() {
+  local other
+  while IFS= read -r other; do
+    if [ "$other" != "$1" ] && [ "$root/$other" -ef "$root/$1" ]; then return 0; fi
+  done <"$work/gone"
+  return 1
+}
+
+# Whether a path, from the project folder, is or goes through a symbolic link.
+has_link() {
   local rest=$1/ part cursor=$root
   while [ -n "$rest" ]; do
     part=${rest%%/*} rest=${rest#*/}
     cursor=$cursor/$part
-    [ ! -L "$cursor" ] || die "$1 goes through a symbolic link"
+    if [ -L "$cursor" ]; then return 0; fi
   done
+  return 1
+}
+
+# Nothing is read or written through a symbolic link, because it can point out of the project.
+refuse_links() { ! has_link "$1" || die "$1 goes through a symbolic link"; }
+
+# Sets $blocker to what is in the way of a file, once the files that $work/gone lists are deleted. Empty when nothing is.
+find_blocker() {
+  local dest=$1 parent=$1 inner
+  blocker=
+  if has_link "$dest"; then blocker="$dest goes through a symbolic link"; return; fi
+  while case "$parent" in */*) true ;; *) false ;; esac do
+    parent=${parent%/*}
+    if [ -f "$root/$parent" ] && ! grep -qxF -- "$parent" "$work/gone"; then
+      blocker="$parent is a file here, and has to be a folder for $dest"
+      return
+    fi
+  done
+  if [ ! -d "$root/$dest" ]; then return; fi
+  (cd "$root/$dest" && find . ! -type d -print) | sed 's|^\./||' >"$work/inside"
+  while IFS= read -r inner; do
+    if ! grep -qxF -- "$dest/$inner" "$work/gone"; then blocker="$dest is a folder here, with $inner in it"; return; fi
+  done <"$work/inside"
 }
 
 # Puts a file in place with one rename, so a stopped run never leaves half a file.
@@ -372,12 +406,14 @@ list_extras() {
   done <"$work/present"
 }
 
-# Writes two lists for a copy: here, a "raw clean name" line for each of its files that exists, and extras.
+# Writes two lists for a copy: here, a "raw clean name" line for each of its files that exists, and extras. LIST names
+# the files of another version, which are looked for too: git may ignore one that is here, so it is no extra.
 scan_copy() {
-  local name=$1 copy=$work/copies/$1 mode blob file dest
+  local name=$1 list=${2:-/dev/null} copy=$work/copies/$1 mode blob file dest
   list_extras "$name" >"$copy/extras"
-  while read -r mode blob file; do printf '%s\n' "$file"; done <"$copy/files" >"$work/scan"
-  cat "$copy/extras" >>"$work/scan"
+  cat "$copy/files" "$list" | while read -r mode blob file; do printf '%s\n' "$file"; done >"$work/scan-all"
+  cat "$copy/extras" >>"$work/scan-all"
+  awk '!seen[$0]++' "$work/scan-all" >"$work/scan"
   : >"$work/scan-links"
   : >"$work/scan-names"
   : >"$work/scan-paths"
@@ -654,24 +690,38 @@ plan_write() {
 # Moves one copy to another version. Sets $outcome to done, stopped (nothing was changed) or marked.
 update_copy() {
   local name=$1 version=$2 commit=$3 copy=$work/copies/$1 source old_version old_shape
-  local mode blob file dest old_blob old_mode action staged_file clashes='' marked=''
+  local mode blob file dest old_blob old_mode action staged_file blocker clashes='' marked=''
   source=$(field "$name" source)
   old_version=$(field "$name" version)
-  scan_copy "$name"
   fetch_commit "$source" "$(field "$name" commit)"
   list_source_files "$source" "$commit" "$(field "$name" path)" "$work/next"
   old_shape=folder
   if has_field "$name" to; then old_shape='file'; fi
   [ "$shape" = "$old_shape" ] || die "$name: $(field "$name" path) is a $shape at $version and was a $old_shape. Remove the copy and add it again"
+  scan_copy "$name" "$work/next"
   : >"$work/plan"
   : >"$work/report"
+  : >"$work/gone"
   cp "$copy/kept" "$work/next-kept"
   planned=0
+  # Files that go come first, so that a file can become a folder, a folder a file, and Foo.h foo.h on a Mac.
+  while read -r mode blob file; do
+    if find_file "$work/next" "$file"; then continue; fi
+    if ! find_here "$name" "$file"; then continue; fi
+    set_dest "$name" "$file"
+    if here_is "$blob"; then
+      printf 'delete - - %s\n' "$file" >>"$work/plan"
+      printf '%s\n' "$dest" >>"$work/gone"
+      echo "  removed: $dest" >>"$work/report"
+    else
+      clashes="$clashes  $dest changed here and is gone in $version"$'\n'
+    fi
+  done <"$copy/files"
   while read -r mode blob file; do
     set_dest "$name" "$file"
     old_blob='' old_mode=$mode
     if find_file "$copy/files" "$file"; then old_blob=$found_blob old_mode=$found_mode; fi
-    if ! find_here "$name" "$file"; then
+    if ! find_here "$name" "$file" || is_going "$dest"; then
       read_blob "$blob" "$work/new"
       plan_write "$work/new" "$mode" "$file"
       echo "  added: $dest" >>"$work/report"
@@ -707,17 +757,12 @@ update_copy() {
       fi
     fi
   done <"$work/next"
-  while read -r mode blob file; do
-    if find_file "$work/next" "$file"; then continue; fi
-    if ! find_here "$name" "$file"; then continue; fi
+  # Only now, when it is known which files go, can it be told whether a file can take the place of a folder.
+  while read -r action mode staged_file file; do
     set_dest "$name" "$file"
-    if here_is "$blob"; then
-      printf 'delete - - %s\n' "$file" >>"$work/plan"
-      echo "  removed: $dest" >>"$work/report"
-    else
-      clashes="$clashes  $dest changed here and is gone in $version"$'\n'
-    fi
-  done <"$copy/files"
+    find_blocker "$dest"
+    if [ -n "$blocker" ]; then clashes="$clashes  $blocker"$'\n'; fi
+  done <"$work/plan"
   if [ -n "$clashes" ]; then
     printf 'STOP  %s stays at %s\n%s' "$name" "$old_version" "$clashes"
     outcome=stopped
@@ -727,7 +772,11 @@ update_copy() {
   while read -r action mode staged_file file; do
     set_dest "$name" "$file"
     case "$action" in
-      write) write_file "$staged_file" "$dest" "$mode" ;;
+      write)
+        # Its files are gone by now, and rmdir takes away nothing but empty folders.
+        if [ -d "$root/$dest" ]; then find "$root/$dest" -depth -type d -exec rmdir {} \;; fi
+        write_file "$staged_file" "$dest" "$mode"
+        ;;
       mode) if [ "$mode" = 100755 ]; then chmod 755 "$root/$dest"; else chmod 644 "$root/$dest"; fi ;;
       delete) delete_file "$dest" ;;
     esac
@@ -854,11 +903,16 @@ command_remove() {
   [ $# -eq 1 ] || die "usage: remove NAME [--keep-files]"
   local name=$1 mode blob file dest
   choose_copies "$name"
-  if has_field "$name" fetched; then
+  if [ "$opt_keep_files" = yes ]; then
+    :
+  elif has_field "$name" fetched; then
     set_fetched_folder "$name"
     refuse_links "$fetched"
+    if [ -d "$root/$fetched" ] && ! fetched_is_whole "$name"; then
+      die "$fetched was changed after it was fetched, and that would be lost. --keep-files forgets the copy and leaves it"
+    fi
     rm -rf "${root:?}/${fetched:?}"
-  elif [ "$opt_keep_files" = no ]; then
+  else
     list_changes "$name"
     if grep -Eq '^(edited|added|accepted) ' "$work/changes"; then
       die "$name has local changes, which would be lost. --keep-files forgets the copy and leaves its files"

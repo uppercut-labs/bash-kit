@@ -248,13 +248,20 @@ finish() {
   rm -f "${bj_job:?}/tree" "${bj_job:?}/tree.new" "${bj_job:?}/tree.watched" "${bj_job:?}/ticks"
 }
 
+# What a look at the job's processes found, for a person to read. A process that became root, as after sudo, takes no
+# signal from anybody else.
+still_running() { [ ! -s "$bj_job/tree" ] || printf 'but could not end process %s' "$(cut -f 1 "$bj_job/tree" | paste -s -d ' ' -)"; }
+
 # end_job STATUS STATE: ends every process of the job, and records why.
 end_job() {
+  local left
   # Bash would write in the log that the command was killed.
   exec 2> /dev/null
   end_helpers no
   if stop_tree "$bj_self" "$bj_child" "$bj_job/tree"; then
-    finish "$1 $2"
+    left=$(still_running)
+    [ -z "$left" ] || printf 'background-job: %s, %s\n' "$2" "$left"
+    finish "$1 $2${left:+, $left}"
   else
     finish "$1 $2"
     kill -s TERM 0
@@ -482,6 +489,7 @@ stop() {
   elif [ "$bj_state" = died ] && [ -e "$bj_job/tree" ]; then
     # The supervisor was killed, and what it started may still run.
     stop_tree '' '' "$bj_job/tree"
+    [ ! -s "$bj_job/tree" ] || printf 'background-job: tried to stop it, %s\n' "$(still_running)" >&2
   fi
   describe
 }
@@ -621,7 +629,7 @@ main() {
       on_host "$@"
       ;;
     -h | --help) usage ;;
-    --version) echo 'background-job 1.1.0' ;;
+    --version) echo 'background-job 1.1.1' ;;
     '') usage >&2; exit 2 ;;
     *) fail 2 "unknown action $bj_action" ;;
   esac

@@ -10,14 +10,14 @@ It is one Bash file. Every source is a git repository, so git is there already, 
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/managed-copies@1.0.0/packages/managed-copies/managed-copies -o ~/.local/bin/managed-copies
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/managed-copies@1.0.1/packages/managed-copies/managed-copies -o ~/.local/bin/managed-copies
 chmod +x ~/.local/bin/managed-copies
 ```
 
 Needs git 2.26 or later. A project can also keep the script as one of its own managed copies, and `update` then renews it too:
 
 ```sh
-managed-copies add managed-copies uppercut-labs/bash-kit packages/managed-copies/managed-copies --version managed-copies@1.0.0 --to tools/
+managed-copies add managed-copies uppercut-labs/bash-kit packages/managed-copies/managed-copies --version managed-copies@1.0.1 --to tools/
 ```
 
 ## Use
@@ -79,7 +79,7 @@ eval "$(managed-copies env --local uppercut-labs/game-kit="$HOME/src/game-kit")"
 | `accept NAME` | Records the local edits as meant |
 | `sync [NAME ...]` | Restores missing files and fetches what is not there. Leaves edits alone |
 | `path NAME`, `env [NAME ...]` | Print where a copy is, as a path or as `export` lines. `--local SOURCE=DIR` points at a checkout |
-| `remove NAME` | Deletes an unedited copy and its lock entry. `--keep-files` only forgets it |
+| `remove NAME` | Deletes an unedited copy, or the folder of a fetched one, and its lock entry. `--keep-files` only forgets it |
 
 Every command takes `--root DIR`. Without it, the project is the nearest folder upward with a lock.
 
@@ -88,13 +88,14 @@ Every command takes `--root DIR`. Without it, the project is the nearest folder 
 | 0 | Done, or clean |
 | 1 | A copy was changed, is incomplete or is behind. `diff` found something |
 | 2 | The command could not run: wrong input, no network, a damaged lock, or nothing to check |
-| 3 | An update met edits it could not merge |
+| 3 | An update met edits it could not merge, or something else in its way |
 
 ## Rules it keeps
 
 - An update decides about every file of a copy before it writes one. If a file needs a person, that copy stays as it was.
+- A file that only exists here is never written over, not even one that git ignores. When a new version brings a file of that name, the update stops and says so.
 - The lock is written last, and each file is replaced with one rename. An update that was interrupted can be run again.
-- The newest release is the tag with the same text before its number and the highest `x.y.z`: `pads@1.10.0` comes after `pads@1.9.0`. Pre-releases do not count. A copy at a branch follows the branch, and one at a commit stays there.
+- The newest release is the tag with the same text before its number and the highest `x.y.z`: `pads@1.10.0` comes after `pads@1.9.0`. Pre-releases do not count. It is never lower than the version you have, also when the source deleted that tag. A copy at a branch follows the branch, and one at a commit stays there.
 - A tag that names another commit than the lock is reported, not followed.
 - The hashes are git's own blob ids, so a CRLF checkout of an LF file is not an edit, and the lock can be compared with the source without a clone.
 - Files git ignores, and the `.uid` and `.import` files Godot writes, do not count as added.

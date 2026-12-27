@@ -6,7 +6,7 @@ Reads named keys from a .env file without ever printing a value, and runs a comm
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/env-file@1.0.0/packages/env-file/env-file -o ~/.local/bin/env-file
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/env-file@1.0.1/packages/env-file/env-file -o ~/.local/bin/env-file
 chmod +x ~/.local/bin/env-file
 ```
 
@@ -61,7 +61,7 @@ There is no command that prints a value, on purpose.
 | `env-file check FILE NAME...` | Says which keys can be used |
 | `env-file names FILE` | Lists the names. Refused when a line is malformed, because the lines after it could be part of a value |
 | `env_file_load FILE NAME...` | After sourcing: sets shell variables, not exported |
-| `env_file_find NAME [OVERRIDE [PLACE...]]` | After sourcing: puts the path in `ENV_FILE_PATH`. It is the variable named `OVERRIDE` when that is set, then the nearest file called `NAME` in the current folder or above, then each `PLACE` |
+| `env_file_find NAME [OVERRIDE [PLACE...]]` | After sourcing: puts the path in `ENV_FILE_PATH`. It is the variable named `OVERRIDE` when that is set, then the nearest file called `NAME` in the current folder or above, then each `PLACE`. A folder of that name, such as a Python environment called `.env`, is passed over |
 
 | Exit status | Meaning |
 | --- | --- |

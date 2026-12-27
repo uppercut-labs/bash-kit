@@ -16,7 +16,7 @@ The script arrives as written. It is not quoted a second time, and it always run
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/remote-run@1.0.0/packages/remote-run/remote-run -o ~/.local/bin/remote-run
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/remote-run@1.0.1/packages/remote-run/remote-run -o ~/.local/bin/remote-run
 chmod +x ~/.local/bin/remote-run
 ```
 
@@ -62,6 +62,7 @@ remote-run: beta: exit 0
 
 ## Limits
 
+- A command that becomes root, as with `sudo`, takes no signal from you, so a limit cannot end it. `remote-run` then ends all the same and names the process that still runs on the host. Put the limit inside, for example with `sudo timeout`, where the host has it.
 - The script's standard input is empty. Copy files with `scp` or `rsync` first.
 - ssh runs with `BatchMode=yes`, so a host that needs a password fails instead of asking. A connection that stops answering is given up after about 45 seconds.
 - The script is a private temporary file on each host while it runs. Don't put a password or key in it.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run-limited 1.0.0: runs a command and stops it, with everything it started, when it passes a limit.
+# run-limited 1.0.1: runs a command and stops it, with everything it started, when it passes a limit.
 #
 #   run-limited [options] [--] COMMAND [ARGUMENT...]
 #
@@ -19,7 +19,7 @@
 # Needs ps and awk. Runs on bash 3.2, which macOS ships, and later, on macOS and Linux.
 set -uo pipefail
 
-rl_version=1.0.0
+rl_version=1.0.1
 
 die() {
   printf 'run-limited: %s\n' "$1" >&2
@@ -78,11 +78,27 @@ look_at_tree() {
   tree_of "$1" "$2" >"$2.new" && mv -f -- "$2.new" "$2"
 }
 
+# is_alive PID: whether the process runs. kill -0 alone cannot tell: it fails for a process of another user, such as one
+# that sudo started, just as it does for one that has ended.
+is_alive() {
+  kill -0 "$1" 2>/dev/null || case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | Z*) return 1 ;; esac
+}
+
+# names_of FILE: the processes in it for a person to read: "12 of root (sleep), 13 of root (cat)".
+names_of() {
+  ps -o pid=,user=,comm= -p "$(cut -f1 "$1" | paste -s -d , -)" 2>/dev/null | awk '{
+    pid = $1; user = $2; sub(/^ *[0-9]+ +[^ ]+ +/, ""); sub(/.*\//, "")
+    printf "%s%s of %s (%s)", (NR > 1 ? ", " : ""), pid, user, $0
+  }'
+}
+
 # stop_tree ROOT FILE GRACE: ends every process of the command: TERM once each, and KILL for what is left after GRACE
-# seconds. CONT lets a process that was paused see the TERM.
+# seconds. CONT lets a process that was paused see the TERM. A process of another user, as after sudo, takes none of
+# them: five seconds after the first KILL this gives up and is false, and FILE holds what still runs.
 stop_tree() {
   local asked=" " pid rest since=$SECONDS
   while look_at_tree "$1" "$2" && [[ -s "$2" ]]; do
+    ((SECONDS - since <= $3 + 5)) || return 1
     if ((SECONDS - since > $3)); then
       while IFS=$'\t' read -r pid rest; do kill -KILL "$pid" 2>/dev/null; done <"$2"
     else
@@ -95,6 +111,7 @@ stop_tree() {
     fi
     sleep 0.2
   done
+  return 0
 }
 
 # The percentage of memory that is free for use, as macOS counts it, or available over total on Linux.
@@ -109,7 +126,7 @@ free_percent() {
 stop() {
   rl_stopped="$1"
   printf 'run-limited: %s; stopped: %s\n' "$2" "$rl_command" >&2
-  stop_tree "$rl_pid" "$rl_tree" "$rl_grace"
+  stop_tree "$rl_pid" "$rl_tree" "$rl_grace" || printf 'run-limited: could not stop %s\n' "$(names_of "$rl_tree")" >&2
 }
 
 # Takes the place of this shell. bash 3.2 calls a missing ./program one that cannot be run, so that is checked here.
@@ -186,7 +203,7 @@ main() {
   trap 'on_signal 130' INT
   trap 'on_signal 143' TERM
 
-  while kill -0 "$rl_pid" 2>/dev/null; do
+  while is_alive "$rl_pid"; do
     if [[ -n "$memory_kb$min_free" ]] || ((SECONDS >= next_look)); then
       look_at_tree "$rl_pid" "$rl_tree"
       next_look=$((SECONDS + 5))
@@ -210,7 +227,8 @@ main() {
     case "$pause" in 0.05) pause=0.1 ;; 0.1) pause=0.2 ;; 0.2) pause=0.5 ;; esac
   done
   trap '' HUP INT TERM
-  wait "$rl_pid" 2>/dev/null || code=$?
+  # It still runs when it could not be stopped. Its end is not waited for then.
+  is_alive "$rl_pid" || wait "$rl_pid" 2>/dev/null || code=$?
   case "$rl_stopped" in
     time) code=124 ;;
     memory | min-free) code=137 ;;
