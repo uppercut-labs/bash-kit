@@ -260,6 +260,103 @@ holds game/addons/flash/old.gd '# keep me'
 run 3 "$tool" update --conflicts
 holds game/addons/flash/plugin.cfg 'version="1.0.0"'
 
+# A source of its own, whose files turn into folders and back.
+shapes=$lab/shapes
+shapes_url=file://$shapes
+release_shapes() { git -C "$shapes" add -A && git -C "$shapes" commit -qm "$1" && git -C "$shapes" tag "shapes@$1"; }
+git init -q "$shapes"
+mkdir "$shapes/kit"
+echo one >"$shapes/kit/first.txt"
+echo one >"$shapes/kit/turns"
+echo one >"$shapes/kit/Case.h"
+release_shapes 1.0.0
+echo two >"$shapes/kit/first.txt"
+echo defaults >"$shapes/kit/local.cfg"
+echo theirs >"$shapes/kit/first.txt.uid"
+release_shapes 1.1.0
+git -C "$shapes" rm -q kit/turns kit/local.cfg kit/first.txt.uid
+mkdir "$shapes/kit/turns"
+echo three >"$shapes/kit/turns/inner.txt"
+echo three >"$shapes/kit/first.txt"
+release_shapes 1.2.0
+git -C "$shapes" rm -qr kit/turns
+echo four >"$shapes/kit/turns"
+echo four >"$shapes/kit/first.txt"
+release_shapes 1.3.0
+git -C "$shapes" mv kit/Case.h kit/case.h
+release_shapes 1.4.0
+add_shapes() { "$tool" add shapes "$shapes_url" kit --version "shapes@$1" --to kit >/dev/null; }
+
+project 'an update never writes over a file that only exists here'
+add_shapes 1.0.0
+echo local.cfg >.gitignore
+echo 'my settings' >kit/local.cfg
+echo mine >kit/first.txt.uid
+run 0 "$tool" check
+run 3 "$tool" update shapes --version shapes@1.1.0
+shows 'kit/local.cfg is already here and shapes@1.1.0 brings its own'
+shows 'kit/first.txt.uid is already here'
+holds kit/local.cfg 'my settings'
+holds kit/first.txt.uid mine
+holds kit/first.txt one
+rm kit/local.cfg kit/first.txt.uid
+run 0 "$tool" update shapes --version shapes@1.1.0
+holds kit/local.cfg defaults
+
+project 'a file becomes a folder and a folder a file'
+add_shapes 1.0.0
+run 0 "$tool" update shapes --version shapes@1.2.0
+holds kit/turns/inner.txt three
+run 0 "$tool" check
+mkdir kit/turns/empty
+run 0 "$tool" update shapes --version shapes@1.3.0
+holds kit/turns four
+run 0 "$tool" check
+
+project 'what is in the way stops the update before it writes'
+add_shapes 1.2.0
+echo kit/turns/mine.txt >.gitignore
+echo mine >kit/turns/mine.txt
+run 3 "$tool" update shapes --version shapes@1.3.0
+shows 'kit/turns is a folder here, with mine.txt in it'
+holds kit/turns/mine.txt mine
+holds kit/first.txt three
+mkdir elsewhere
+rm kit/turns/mine.txt
+mv kit/turns elsewhere/turns
+ln -s ../elsewhere/turns kit/turns
+run 3 "$tool" update shapes --version shapes@1.3.0
+shows 'kit/turns/inner.txt goes through a symbolic link'
+holds elsewhere/turns/inner.txt three
+holds kit/first.txt three
+
+project 'a file whose name only changes case is still there'
+add_shapes 1.3.0
+# On a disk that ignores case both names are one file. Elsewhere a hard link stands in for that, with an rm that takes
+# both names away.
+if [ ! -e kit/case.h ]; then
+  ln kit/Case.h kit/case.h
+  # shellcheck disable=SC2016 # for the script that is written
+  printf '#!/bin/sh\ncase "$*" in *kit/Case.h) %s -f kit/case.h ;; esac\nexec %s "$@"\n' "$(type -P rm)" "$(type -P rm)" >"$lab/bin/rm"
+  chmod +x "$lab/bin/rm"
+fi
+run 0 "$tool" update shapes --version shapes@1.4.0
+rm -f "$lab/bin/rm"
+hash -r
+holds kit/case.h one
+run 0 "$tool" check
+
+project 'a release tag that was deleted never leads to an older version'
+git -C "$shapes" tag old@1.0.0 shapes@1.0.0
+git -C "$shapes" tag old@1.1.0 shapes@1.1.0
+"$tool" add old "$shapes_url" kit --version old@1.1.0 --to kit >/dev/null
+git -C "$shapes" tag -d old@1.1.0 >/dev/null
+run 1 "$tool" check --remote
+shows 'old@1.1.0 is gone'
+hides 'is out'
+run 2 "$tool" update
+holds kit/first.txt two
+
 project 'an interrupted update can be run again'
 add_flash
 cp managed-copies.lock lock-before
@@ -336,8 +433,10 @@ else
   echo 'note: zsh is not installed, so env was read by bash only'
 fi
 mkdir -p "$lab/it's here/packages/pads"
-eval "$("$tool" env --local "$kit_url=$lab/it's here" ps2.pads-c)"
-is_true 'a quote in a path broke env' [ "$PS2_PADS_C" = "$lab/it's here/packages/pads" ]
+for folder in "$lab/it's here" "$lab//it's here/"; do
+  eval "$("$tool" env --local "$kit_url=$folder" ps2.pads-c)"
+  is_true "a quote in a path broke env, given as $folder" [ "$PS2_PADS_C" = "$lab/it's here/packages/pads" ]
+done
 run 2 "$tool" env --local "$kit_url=$lab/it's here"
 shows 'has no tools/greet.sh, which greet needs'
 hides 'export'
@@ -419,6 +518,12 @@ holds scripts/greet.sh '# mine'
 run 0 "$tool" remove greet --keep-files
 holds scripts/greet.sh '# mine'
 run 2 "$tool" check
+"$tool" add pads "$kit_url" packages/pads --version pads@1.0.0 --fetched >/dev/null 2>&1
+echo '// mine' >>.managed-copies/pads-*/src/pads.c
+run 2 "$tool" remove pads
+shows 'was changed after it was fetched'
+run 0 "$tool" remove pads --keep-files
+grep -rqF '// mine' .managed-copies || fail 'the changed fetched copy is gone'
 
 project 'nothing leaves the project folder'
 mkdir "$lab/outside"
@@ -513,7 +618,7 @@ TMPDIR=$lab/scratch add_greet greet-v1.0.0
 TMPDIR=$lab/scratch run 1 "$tool" check --remote
 is_true 'files are left in the temporary folder' [ -z "$(ls -A "$lab/scratch")" ]
 run 0 "$tool" version
-shows 'managed-copies 1.0.0'
+shows 'managed-copies 1.0.1'
 run 0 "$tool" help
 shows 'Exit codes'
 hides '#!/'
