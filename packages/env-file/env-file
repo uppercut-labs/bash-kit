@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# env-file 1.0.0: read named keys from a .env file without ever printing a value.
+# env-file 1.0.1: read named keys from a .env file without ever printing a value.
 #
 #   env-file run FILE NAME... -- COMMAND [ARG...]
 #       Run COMMAND with the named keys in its environment. The values come from FILE alone, never pass through an
@@ -200,14 +200,15 @@ env_file_find() {
   fi
   folder=$(pwd -P)
   while [[ $folder != / && $folder != '' ]]; do
-    if [[ -e $folder/$name ]]; then
+    # A folder is passed over: `.env` is also what some give a Python environment.
+    if [[ -e $folder/$name && ! -d $folder/$name ]]; then
       ENV_FILE_PATH=$folder/$name
       return 0
     fi
     folder=${folder%/*}
   done
   for path in "/$name" "$@"; do
-    if [[ -e $path ]]; then
+    if [[ -e $path && ! -d $path ]]; then
       # shellcheck disable=SC2034 # for the caller
       ENV_FILE_PATH=$path
       return 0
@@ -222,17 +223,19 @@ _env_file_usage() {
   exit 2
 }
 
+# The keys become variables of the function that is running, so a local here has a name that no key has: a key called
+# `names` would land in an array, which bash does not export.
 _env_file_run() {
-  local file=${1:-}
-  local names=()
+  local _ef_path=${1:-}
+  local _ef_asked=()
   shift || _env_file_usage
   while (($# > 0)) && [[ $1 != -- ]]; do
-    names[${#names[@]}]=$1
+    _ef_asked[${#_ef_asked[@]}]=$1
     shift
   done
-  (($# > 1 && ${#names[@]} > 0)) || _env_file_usage
+  (($# > 1 && ${#_ef_asked[@]} > 0)) || _env_file_usage
   shift
-  _env_file_assign export "$file" "${names[@]}" || exit 1
+  _env_file_assign export "$_ef_path" "${_ef_asked[@]}" || exit 1
   unset _ENV_FILE_KEYS _ENV_FILE_VALUES _ENV_FILE_STATES
   set +e
   exec "$@"
@@ -292,7 +295,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     check) _env_file_check "$@" ;;
     names) _env_file_list "$@" ;;
     -h | --help) sed -n '2,/^$/s/^# \{0,1\}//p' "${BASH_SOURCE[0]}" ;;
-    --version) printf 'env-file 1.0.0\n' ;;
+    --version) printf 'env-file 1.0.1\n' ;;
     *) _env_file_usage ;;
   esac
 fi

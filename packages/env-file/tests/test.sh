@@ -5,7 +5,7 @@ set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 script=$here/../env-file
-work=$(mktemp -d)
+work=$(mktemp -d) || exit 1
 trap 'rm -rf "$work"' EXIT
 passed=0
 failed=0
@@ -151,6 +151,10 @@ got=$(bash -xc '. "$1"; env_file_load keys.env A; [ -n "$A" ]; echo "${#A}"' bas
 same 'a trace of a caller shows nothing while the keys are read' "+ '[' -n hunter2 ']'" "$(grep hunter2 <<<"$got")"
 same 'the trace is back on after the keys are read' yes "$([[ $got == *'+ echo 7'* ]] && echo yes || echo no)"
 
+printf 'names=one\nfile=two\n' >small.env
+# shellcheck disable=SC2016 # for the child
+same 'run hands over keys with everyday names' 'one two' "$(bash "$script" run small.env names file -- sh -c 'echo "$names $file"')"
+
 mkdir -p work/repo/scripts other
 touch work/shared.env other/shared.env
 found() { (
@@ -164,6 +168,8 @@ real=$(pwd -P)
 same 'find takes the file above the current folder' "$real/work/shared.env" "$(found work/repo/scripts shared.env)"
 touch work/repo/shared.env
 same 'find takes the nearest file' "$real/work/repo/shared.env" "$(found work/repo/scripts shared.env)"
+mkdir work/repo/scripts/shared.env
+same 'find passes over a folder of that name' "$real/work/repo/shared.env" "$(found work/repo/scripts shared.env)"
 same 'find puts the override first' /gone/shared.env \
   "$(SHARED_ENV=/gone/shared.env found work/repo shared.env SHARED_ENV)"
 same 'find tries the places last' "$real/other/shared.env" \
