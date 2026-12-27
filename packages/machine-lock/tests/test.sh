@@ -204,6 +204,70 @@ END
   done
 }
 
+# Stands in for a process that became root: the script's own kill refuses the one that the file "root" names, as the
+# system does, alone or in its group. ps and /proc show it as before.
+refuse_signals() {
+  # shellcheck disable=SC2329  # the script calls it
+  kill() {
+    local refused target="${!#}" pid sent=1
+    refused="$(cat "$REFUSED" 2>/dev/null)"
+    [ "$target" != "$refused" ] || return 1
+    case "$target" in
+      -*)
+        for pid in $(ps -A -o pid=,pgid= | awk -v group="${target#-}" '$2 == group { print $1 }'); do
+          [ "$pid" = "$refused" ] || { builtin kill "$1" "$pid" 2>/dev/null && sent=0; }
+        done
+        return "$sent"
+        ;;
+      *) builtin kill "$@" ;;
+    esac
+  }
+  export REFUSED="$TEST_DIR/root"
+  export -f kill
+}
+
+test_a_turn_stays_taken_while_a_root_command_runs() {
+  local command
+  ps -A -o pid=,pgid= >/dev/null 2>&1 || skip "needs a ps that takes -A"
+  # The command itself is root, or something that it waits for.
+  for command in 'echo $$ >root; exec sleep 40' 'sh -c "echo \$\$ >root; exec sleep 40"; true'; do
+    rm -f root
+    refuse_signals
+    lock run desk --owner first -- sh -c "$command" 2>said &
+    wait_until 5 test -s root || fail "the command did not start"
+    unset -f kill
+    kill -TERM "$(sed -n 1p locks/desk.1.holder)"
+    sleep 3
+    capture lock who desk
+    contains "$out" "first: " "who"
+    capture lock run desk --wait 0s -- touch ran
+    equal "$code" 75 "the next turn"
+    contains "$(cat said)" "machine-lock: process $(cat root) is another user's" "the message"
+    kill -KILL "$(cat root)" || fail "it had ended, so this tested nothing"
+    capture lock run desk --wait 10s -- echo mine
+    equal "$code/$out" "0/mine" "when it has ended"
+    wait
+  done
+  [ ! -e ran ] || fail "two had the turn"
+}
+
+test_acquire_for_a_process_of_another_user() {
+  sleep 40 &
+  echo $! >root
+  refuse_signals
+  capture lock acquire desk --for $!
+  equal "$code/$out/$err" "0//" "acquire"
+  sleep 2.5
+  capture lock who desk
+  contains "$out" "pid $! " "who"
+  capture lock run desk --wait 0s -- true
+  equal "$code" 75 "the next turn"
+  unset -f kill
+  kill $!
+  wait $! 2>/dev/null
+  wait_until 5 is_free desk || fail "the turn was not given back"
+}
+
 test_gap_between_starts() {
   local i first last
   for i in 1 2 3; do lock run desk --slots 3 --gap 2s -- sh -c 'date +%s >>starts; sleep 1' 2>/dev/null & done
@@ -228,6 +292,9 @@ test_with_perl_and_ps() {
   equal "$(many 12 3)" 3 "the most at once, of 12 jobs with 3 slots"
   test_a_holder_may_ask_again
   test_a_script_holds_its_turn_until_it_ends
+  rm -rf root said
+  test_a_turn_stays_taken_while_a_root_command_runs
+  test_acquire_for_a_process_of_another_user
 }
 
 test_who_without_a_boot_id() {

@@ -8,7 +8,7 @@ It is one Bash file for macOS and Linux. macOS has no `flock` command, and the u
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/machine-lock@1.0.0/packages/machine-lock/machine-lock -o ~/.local/bin/machine-lock
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/machine-lock@1.0.1/packages/machine-lock/machine-lock -o ~/.local/bin/machine-lock
 chmod +x ~/.local/bin/machine-lock
 ```
 
@@ -66,7 +66,7 @@ waiting  2s       pid 7768    agent 2: echo my turn
 - Turns go in the order the callers came, to the second. A caller that dies while it waits loses its place.
 - A job that has a turn may ask again, itself or through a script it calls. It goes on at once, and only the first one gives the turn back.
 - What the command leaves running, such as a booted simulator, does not keep the turn.
-- `kill` and Ctrl-C on `run` go on to the command, and the turn stays taken until the command has really ended.
+- `kill` and Ctrl-C on `run` go on to the command, and the turn stays taken until the command has really ended. That holds for a command that became root, as with `sudo`, too: it takes no signal from you, so `machine-lock` names it and keeps the turn until it ends by itself.
 - The command gets no input from a terminal. Piped input is its own.
 
 The files are in `$MACHINE_LOCK_HOME`, by default `~/.local/state/machine-lock`. Leave them there: removing a lock file while it is held lets a second job in. Other programs can use the same lock with `flock` on `NAME.1.lock`, or on `NAME.1.lock` to `NAME.N.lock` with N slots.
