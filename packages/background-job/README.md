@@ -13,12 +13,12 @@ A loop that waits for a marker in a log never ends when the job crashes before i
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/background-job@1.1.0/packages/background-job/background-job -o ~/.local/bin/background-job.new
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/background-job@1.1.1/packages/background-job/background-job -o ~/.local/bin/background-job.new
 chmod +x ~/.local/bin/background-job.new
 mv ~/.local/bin/background-job.new ~/.local/bin/background-job
 ```
 
-These lines also update an older version while its jobs run. Records and running jobs of 1.0.0 work with 1.1.0.
+These lines also update an older version while its jobs run. Records and running jobs of 1.0.0 and 1.1.0 work with 1.1.1.
 
 ## Use
 
@@ -82,6 +82,7 @@ The values go into the command's environment and into no file and no argument li
 
 ## Limits
 
+- A command that becomes root, as with `sudo`, takes no signal from you, so neither `stop` nor a limit can end it. The job is then given up after about 15 seconds, and its state and log name the process that still runs: `build: stopped, but could not end process 4711, exit 143`.
 - Records are in `~/.background-jobs`, or in `$BACKGROUND_JOB_DIR`. They are readable only by you and hold the command line and the log. With `--on` they are on the host, in its own folder.
 - Jobs do not start again after a restart of the machine.
 - The processes of a job are looked at every two seconds while it runs. One that leaves for a session of its own and loses its parent between two looks is not found. For the same reason `-i` may be a few seconds late.

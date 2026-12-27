@@ -172,6 +172,26 @@ is 'nothing is added to its log' 1 "$(($(bj log stubborn | wc -l)))"
 run bj status stubborn
 is 'a job that ignores TERM is ended' 'stubborn: stopped, exit 143:gone' "$out:$(gone "$(bj log stubborn)")"
 
+# Stands in for a process that became root: the script's own kill refuses the one that the file "root" names, as the
+# system does, and signals the others of a list. ps shows it as before.
+kill() {
+  local refused argument others=()
+  refused=$(cat "$REFUSED" 2> /dev/null)
+  for argument in "$@"; do [ "$argument" = "$refused" ] || others+=("$argument"); done
+  [ $# -eq ${#others[@]} ] || case ${others[$((${#others[@]} - 1))]} in *[!0-9]*) return 1 ;; esac
+  builtin kill "${others[@]}"
+}
+export REFUSED="$scratch/root"
+export -f kill
+bj start -t 1 as-root -- sh -c 'echo $$ > "$REFUSED"; exec sleep 39' > /dev/null
+run bj wait -t 40 as-root
+unset -f kill
+is 'a job that became root and cannot be ended says so' "124:as-root: timed out, but could not end process $(cat "$REFUSED"), exit 124" "$status:$err"
+is 'in its log too' "background-job: timed out, but could not end process $(cat "$REFUSED")" "$out"
+is 'because it still runs' alive "$(gone "$(cat "$REFUSED")")"
+kill -KILL "$(cat "$REFUSED")"
+unset REFUSED
+
 SECONDS=0
 is 'whoever reads the output of start does not wait for the job' 'piped: started yes' "$(bj start piped -- sleep 30 2>&1) $([ $SECONDS -lt 15 ] && echo yes)"
 bj stop piped > /dev/null
