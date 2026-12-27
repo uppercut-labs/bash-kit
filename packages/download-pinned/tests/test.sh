@@ -26,7 +26,7 @@ start_server() {
     server=$!
     # shellcheck disable=SC2064
     trap "kill $server 2>/dev/null" EXIT
-    wait_until 5 grep -q "^ACCEPT\|rror" requests
+    wait_until 5 grep -q -e "^ACCEPT" -e "rror" requests
     if grep -q "^ACCEPT" requests && kill -0 "$server" 2>/dev/null; then
       url="https://localhost:$port"
       return 0
@@ -203,6 +203,18 @@ unpacked out/whole" "with the archive kept"
   [[ -x out/whole/tool-1.0/bin/tool ]] || fail "the top folder is missing without --drop-top"
 }
 
+test_unpacks_an_archive_with_a_colon_in_its_name() {
+  # Windows has no such file names.
+  case "$(uname -s)" in MINGW* | MSYS*) skip "no colon in a file name here" ;; esac
+  echo code >tool
+  tar -cf ./tool:2.tar tool
+  # The archive is already there with its hash, so nothing is fetched.
+  download https://localhost/tool.tar "$(hash_of tool:2.tar)" tool:2.tar --unpack out
+  equal "$code/$out/$err" "0/kept tool:2.tar
+unpacked out/" "the run"
+  equal "$(cat out/tool)" code "the file"
+}
+
 test_unpack_refuses_a_folder_with_something_in_it() {
   start_server
   make_archives
@@ -332,6 +344,7 @@ https://localhost/x $zeros a b
 https://localhost/x $zeros file --drop-top
 https://localhost/x $zeros file --tries none
 https://localhost/x $zeros file --base-url https://localhost
+https://localhost/x $zeros file --unpack /
 --unpack
 --colour
 --list

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# download-pinned 1.0.0: downloads a file over https and keeps it only if its SHA-256 is the one you pinned.
+# download-pinned 1.0.1: downloads a file over https and keeps it only if its SHA-256 is the one you pinned.
 #
 #   download-pinned [options] URL SHA256 FILE                       download to FILE
 #   download-pinned [options] URL SHA256 [FILE] --unpack DIR        and unpack the archive into DIR
@@ -23,7 +23,7 @@
 # Needs curl, and unzip for a zip. Runs on bash 3.2, which macOS ships, and later, on macOS and Linux.
 set -euo pipefail
 
-VERSION=1.0.0
+VERSION=1.0.1
 PARTIAL="" # what the running step has written so far
 ARCHIVE="" # an archive that goes once it is unpacked
 
@@ -141,6 +141,8 @@ check_entries() {
 # unpack ARCHIVE HASH DIR
 unpack() {
   local archive="$1" hash="$2" dir="$3" source top
+  # GNU tar takes a name like tool:2.tar for a file on the computer "tool". A folder in front stops that.
+  [[ "$archive" == /* ]] || archive="./$archive"
   [[ ! -e "$dir" || -d "$dir" ]] || die "The destination is a file: $dir"
   [[ ! -d "$dir" || -z "$(ls -A -- "$dir")" ]] || die "The destination is not empty: $dir"
   check_entries "$archive"
@@ -231,7 +233,7 @@ main() {
       *) arguments+=("$1"); shift; continue ;;
     esac
     case "$1" in
-      --unpack) dir="${2%/}" ;;
+      --unpack) [[ "$2" == *[!/]* ]] || die "--unpack needs a folder of its own, not $2" 2; dir="${2%/}" ;;
       --list) list_file="$2" ;;
       --base-url) base="$2" ;;
       --tries) [[ "$2" =~ ^[1-9][0-9]*$ ]] || die "--tries takes a number, not $2" 2; TRIES="$2" ;;
