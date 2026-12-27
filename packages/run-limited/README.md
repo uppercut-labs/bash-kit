@@ -8,7 +8,7 @@ A stock Mac has no `timeout`, and the usual stand-in, `perl -e 'alarm ...; exec 
 
 ```sh
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/run-limited@1.0.0/packages/run-limited/run-limited -o ~/.local/bin/run-limited
+curl -fsSL https://raw.githubusercontent.com/uppercut-labs/bash-kit/run-limited@1.0.1/packages/run-limited/run-limited -o ~/.local/bin/run-limited
 chmod +x ~/.local/bin/run-limited
 ```
 
@@ -65,6 +65,8 @@ GNU `timeout` uses the same codes.
 - It is watched from outside. Memory is looked at twice a second, so a limit can be passed for a moment, and `--time` is a second late at most.
 - A process that leaves for a session of its own and loses its parent between two looks is not found. Looks are 5 seconds apart, or half a second with a memory limit.
 - The memory counted is what `ps` calls RSS. Memory that several processes share is counted for each, and on a Mac compressed memory is not counted. Add `--min-free` to guard a Mac against a runaway.
+- A command that becomes root, as with `sudo`, takes no signal from you, so no limit can end it. `run-limited` gives up five seconds after the KILL, says which process still runs, and exits with 124, 137 or the signal's code all the same. Put the limit inside instead: `sudo run-limited --time 20m -- command`.
+- Under `nohup`, or in any shell that ignores HUP, a HUP does not end the command either. A TERM does.
 - When `run-limited` itself is killed with `kill -9`, the command goes on without a limit.
 - macOS removes `DYLD_*` variables whenever a system program such as `/bin/bash` starts. Set them in a script that is the command.
 - Works on macOS and Linux, with Bash 3.2 or later. It does not work in Git Bash on Windows: the `ps` there cannot list what it needs, and it stops with exit code 125 before it starts the command.

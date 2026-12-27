@@ -84,6 +84,44 @@ test_a_command_that_ignores_term_is_killed() {
   ((SECONDS - started < 15)) || fail "it took $((SECONDS - started))s"
 }
 
+# Stands in for a process that became root: the script's own kill refuses the one that the file "root" names, as the
+# system does. ps shows it as before.
+refuse_signals() {
+  # shellcheck disable=SC2329  # the script calls it
+  kill() {
+    if [ -s "$REFUSED" ] && [ "${!#}" = "$(cat "$REFUSED")" ]; then
+      echo "kill: (${!#}) - Operation not permitted" >&2
+      return 1
+    fi
+    builtin kill "$@"
+  }
+  export REFUSED="$TEST_DIR/root"
+  export -f kill
+}
+
+test_a_command_that_becomes_root_does_not_run_on_unseen() {
+  local started=$SECONDS
+  refuse_signals
+  limited --time 1s --grace 1s --report report -- sh -c 'echo $$ >root; exec sleep 40'
+  unset -f kill
+  equal "$code/$(field stopped)" "124/time" "the exit code"
+  contains "$(tail -1 <<<"$err")" "run-limited: could not stop $(cat root) of " "the message"
+  contains "$(tail -1 <<<"$err")" " (sleep)" "the message"
+  ((SECONDS - started < 15)) || fail "it took $((SECONDS - started))s"
+  kill -KILL "$(cat root)" || fail "the process had ended, so this tested nothing"
+}
+
+test_a_child_that_becomes_root_does_not_hold_it_up() {
+  local started=$SECONDS
+  refuse_signals
+  limited --time 1s --grace 1s -- sh -c 'sh -c "echo \$\$ >root; exec sleep 40"; true'
+  unset -f kill
+  equal "$code" 124 "the exit code"
+  contains "$err" "run-limited: could not stop $(cat root) of " "the message"
+  ((SECONDS - started < 15)) || fail "it took $((SECONDS - started))s"
+  kill -KILL "$(cat root)" || fail "the process had ended, so this tested nothing"
+}
+
 test_a_command_gets_time_to_clean_up() {
   limited --time 1s --grace 10s -- sh -c 'trap "echo cleaned up >after; exit 0" TERM; while :; do sleep 0.2; done'
   equal "$code/$(cat after)" "124/cleaned up" "a command that handles TERM"
